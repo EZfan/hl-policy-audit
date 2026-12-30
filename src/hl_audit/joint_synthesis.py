@@ -142,6 +142,7 @@ class OpenAICompatibleClient:
         api_base_env: str = "OPENROUTER_BASE_URL",
         timeout_s: float = 120.0,
         enable_reasoning: bool = False,
+        max_tokens: int | None = None,
     ) -> None:
         import urllib.error
         import urllib.request
@@ -154,6 +155,7 @@ class OpenAICompatibleClient:
         self.timeout_s = timeout_s
         self.is_openrouter = "openrouter.ai" in self.api_base
         self.enable_reasoning = enable_reasoning
+        self.max_tokens = max_tokens
 
     def complete(
         self, messages: list[dict[str, str]], *, temperature: float | None = None
@@ -168,6 +170,7 @@ class OpenAICompatibleClient:
                 is_openrouter=self.is_openrouter,
                 temperature=temperature if temperature is not None else 0.4,
                 enable_reasoning=self.enable_reasoning,
+                max_tokens=self.max_tokens,
             )
             data = json.dumps(body).encode("utf-8")
             req = self._urllib_request.Request(
@@ -227,15 +230,16 @@ def build_chat_request_body(
     is_openrouter: bool,
     temperature: float = 0.4,
     enable_reasoning: bool = False,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature}
     if is_openrouter:
         if enable_reasoning:
             body["reasoning"] = {"effort": "low"}
-            body["max_tokens"] = 2400
+            body["max_tokens"] = max_tokens if max_tokens is not None else 2400
         else:
             body["reasoning"] = {"enabled": False}
-            body["max_tokens"] = 900
+            body["max_tokens"] = max_tokens if max_tokens is not None else 900
     return body
 
 
