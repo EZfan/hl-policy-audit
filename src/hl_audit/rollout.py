@@ -34,6 +34,8 @@ def run_episode(
     max_steps: int,
 ) -> EpisodeResult:
     obs, _ = env.reset(seed=seed)
+    if hasattr(policy, "on_reset"):
+        policy.on_reset()
     obs = np.asarray(obs, dtype=np.float64)
     total = 0.0
     step_idx = 0

@@ -30,9 +30,11 @@ def apply_physics_scales(
     model.geom_friction[:] = snap.geom_friction * friction_scale
     model.body_mass[:] = snap.body_mass
     model.body_inertia[:] = snap.body_inertia
-    if mass_scale != 1.0:
-        model.body_mass[1:] = snap.body_mass[1:] * mass_scale
-        model.body_inertia[1:] = snap.body_inertia[1:] * mass_scale
+    n_mass = min(model.body_mass.shape[0], snap.body_mass.shape[0])
+    if n_mass > 1 and mass_scale != 1.0:
+        model.body_mass[1:n_mass] = snap.body_mass[1:n_mass] * mass_scale
+        if model.body_inertia.shape == snap.body_inertia.shape:
+            model.body_inertia[1:n_mass] = snap.body_inertia[1:n_mass] * mass_scale
     mujoco.mj_setConst(model, data)
 
 

@@ -13,12 +13,23 @@ from stable_baselines3 import SAC
 from sb3_contrib import TQC
 
 from envpool.mujoco.gym import heuristic as hl_heuristic
-from hl_audit.checkpoints import PINNED_CHECKPOINTS, CheckpointSpec
+from hl_audit.checkpoints import PINNED_CHECKPOINTS, CheckpointSpec, align_drl_observation
 
-_HL_ENV_MAP = {
-    "Ant-v5": hl_heuristic.Ant,
-    "HalfCheetah-v5": hl_heuristic.HalfCheetah,
-    "Walker2d-v5": hl_heuristic.Walker2d,
+_HL_ENV_MAP: dict[str, type] = {
+    cls.task: cls
+    for cls in (
+        hl_heuristic.Ant,
+        hl_heuristic.HalfCheetah,
+        hl_heuristic.Hopper,
+        hl_heuristic.Humanoid,
+        hl_heuristic.HumanoidStandup,
+        hl_heuristic.InvertedDoublePendulum,
+        hl_heuristic.InvertedPendulum,
+        hl_heuristic.Pusher,
+        hl_heuristic.Reacher,
+        hl_heuristic.Swimmer,
+        hl_heuristic.Walker2d,
+    )
 }
 
 
@@ -49,16 +60,74 @@ def load_sb3_policy(spec: CheckpointSpec):
 class DeepRLPolicy:
     """SB3 policy loaded from pinned Minari HF checkpoint."""
 
-    def __init__(self, env_id: str, *, cache_dir: str | None = None) -> None:
-        del cache_dir  # hf_hub_download manages default cache
+    def __init__(self, env_id: str) -> None:
         spec = PINNED_CHECKPOINTS[env_id]
         self.spec = spec
+        self.env_id = env_id
         self._model = load_sb3_policy(spec)
 
     def __call__(self, obs: np.ndarray, step: int) -> np.ndarray:
         del step
+        obs = align_drl_observation(self.env_id, obs)
         action, _ = self._model.predict(obs, deterministic=True)
         return np.asarray(action, dtype=np.float64).reshape(-1)
+
+
+def lbg_ant_dir(lbg_dir: str) -> Path:
+    root = Path(lbg_dir).expanduser().resolve()
+    ant = root / "mujoco" / "ant"
+    if (ant / "heuristic_ant.py").is_file():
+        return ant
+    if (root / "heuristic_ant.py").is_file():
+        return root
+    raise FileNotFoundError(f"learning-beyond-gradients ant policies not under {root}/mujoco/ant")
+
+
+def _import_module_from_path(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class LBGStatefulPolicy:
+    """Wrapper calling reset() on episode boundaries for stateful LBG controllers."""
+
+    def __init__(self, factory: Callable[[], object]) -> None:
+        self._factory = factory
+        self._inner = factory()
+
+    def on_reset(self) -> None:
+        self._inner = self._factory()
+        if hasattr(self._inner, "reset"):
+            self._inner.reset()
+
+    def __call__(self, obs: np.ndarray, step: int) -> np.ndarray:
+        del step
+        return np.asarray(self._inner.act(obs), dtype=np.float64)
+
+
+def load_lbg_rhythmic_ant(lbg_dir: str) -> LBGStatefulPolicy:
+    ant_dir = lbg_ant_dir(lbg_dir)
+    mod = _import_module_from_path("lbg_heuristic_ant", ant_dir / "heuristic_ant.py")
+
+    def factory():
+        return mod.RhythmicAntAgent()
+
+    return LBGStatefulPolicy(factory)
+
+
+def load_lbg_mpc_ant(lbg_dir: str) -> LBGStatefulPolicy:
+    ant_dir = lbg_ant_dir(lbg_dir)
+    mod = _import_module_from_path("lbg_heuristic_ant_mpc", ant_dir / "heuristic_ant_min_policy.py")
+
+    def factory():
+        return mod.AntMPCPolicy()
+
+    return LBGStatefulPolicy(factory)
 
 
 def build_policy(
@@ -66,7 +135,7 @@ def build_policy(
     kind: str,
     *,
     lbg_dir: str | None = None,
-) -> Callable[[np.ndarray, int], np.ndarray]:
+):
     kind = kind.lower()
     if kind in ("hl", "hl_v2", "heuristic"):
         return HLV2Policy(env_id)
@@ -75,39 +144,9 @@ def build_policy(
     if kind in ("hl_v1_rhythmic", "lbg_rhythmic"):
         if not lbg_dir:
             raise ValueError("hl_v1 policies require --lbg-dir")
-        return _load_lbg_rhythmic_ant(lbg_dir)
+        return load_lbg_rhythmic_ant(lbg_dir)
     if kind in ("hl_v1_mpc", "lbg_mpc"):
         if not lbg_dir:
             raise ValueError("hl_v1 policies require --lbg-dir")
-        return _load_lbg_mpc_ant(lbg_dir)
+        return load_lbg_mpc_ant(lbg_dir)
     raise ValueError(f"Unknown policy kind: {kind}")
-
-
-def _ensure_lbg_on_path(lbg_dir: str) -> Path:
-    root = Path(lbg_dir).expanduser().resolve()
-    if not root.is_dir():
-        raise FileNotFoundError(lbg_dir)
-    if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
-    return root
-
-
-def _load_lbg_rhythmic_ant(lbg_dir: str) -> Callable[[np.ndarray, int], np.ndarray]:
-    _ensure_lbg_on_path(lbg_dir)
-    mod = importlib.import_module("heuristic_ant")
-    agent = mod.RhythmicAntAgent()
-    return lambda obs, step: np.asarray(agent.step(obs, step), dtype=np.float64)
-
-
-def _load_lbg_mpc_ant(lbg_dir: str) -> Callable[[np.ndarray, int], np.ndarray]:
-    root = _ensure_lbg_on_path(lbg_dir)
-    spec = importlib.util.spec_from_file_location(
-        "lbg_heuristic_ant_min",
-        root / "heuristic_ant_min_policy.py",
-    )
-    if spec is None or spec.loader is None:
-        raise ImportError("heuristic_ant_min_policy.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    policy = mod.build_policy()
-    return lambda obs, step: np.asarray(policy(obs), dtype=np.float64)
