@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hl-audit"
+version = "0.1.0"
+description = "OOD generalization and causal ablation audit of HL programmatic policies vs Deep RL on MuJoCo v5"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "gymnasium[mujoco]==1.2.3",
+  "mujoco==3.6.0",
+  "envpool==1.4.0",
+  "numpy==2.2.6",
+  "stable-baselines3==2.9.2",
+  "sb3-contrib==2.9.2",
+  "huggingface-hub>=0.20",
+  "matplotlib>=3.8",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+hl-audit-exp1 = "hl_audit.cli_exp1:main"
+hl-audit-exp2 = "hl_audit.cli_exp2:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]
