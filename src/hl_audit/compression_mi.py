@@ -89,6 +89,29 @@ def policy_call_source(env_id: str) -> str:
     return textwrap.dedent(inspect.getsource(cls.__call__))
 
 
+@dataclass(frozen=True)
+class SolverComplexity:
+    """Canonical |solver| metrics (alpha-renamed AST, gzip level 9, mtime=0)."""
+
+    source_bytes: int
+    gzip_bytes: int
+    ast_nodes: int
+
+
+def solver_complexity(source: str) -> SolverComplexity:
+    canon = canonicalize_source(source, alpha_rename=True)
+    tree = ast.parse(canon.decode("utf-8"))
+    return SolverComplexity(
+        source_bytes=len(canon),
+        gzip_bytes=_gzip_len(canon),
+        ast_nodes=sum(1 for _ in ast.walk(tree)),
+    )
+
+
+def empirical_solver_mi(size_a: int, size_b: int, size_joint: int) -> float:
+    return float(size_a + size_b - size_joint)
+
+
 def canonicalize_source(src: str, *, alpha_rename: bool = False) -> bytes:
     tree = ast.parse(src)
     tree = _StripDocstrings().visit(tree)
