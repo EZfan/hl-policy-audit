@@ -1,52 +1,54 @@
 # HL Policy Audit (`hl_audit`)
 
-Reproducible MuJoCo **Gymnasium v5** evaluation suite comparing **Heuristic Learning (HL) v2** programmatic policies from [envpool](https://github.com/sail-sg/envpool) against **aligned Deep RL** checkpoints pinned to [Minari / `mujoco11.csv`](https://github.com/Trinkle23897/beating-neural-nets/blob/main/results/mujoco11.csv).
+We audit **Heuristic Learning (HL)**—LLM-synthesized programmatic control from Jiayi Weng’s [`beating-neural-nets`](https://github.com/Trinkle23897/beating-neural-nets) / envpool and [`learning-beyond-gradients`](https://github.com/jiayi-weng/learning-beyond-gradients)—against **Deep RL** (SAC/TQC) on **11 MuJoCo v5** environments (**5,280** rollout episodes), with causal block ablation, unsupervised compression, joint-solver MI, and OOD repair.
 
-**MVP (default):** `HalfCheetah-v5`, `Ant-v5`, `Walker2d-v5` — use `--envs mvp3` or `--envs all11` for the full MuJoCo-11 grid.
+## Core Finding 1 — Paradigm-Dependent OOD Complementarity
 
-## Install
+Not “code > neural” or “neural > code”: each paradigm wins different OOD axes.
+
+See `assets/figures/fig3_mujoco11_ood_summary.png` and `assets/figures/fig1_ood_cliff.png`.
+
+| Axis | HL v2 (reactive code) | Deep RL (SAC/TQC) |
+|------|------------------------|-------------------|
+| **1-step action delay** | Wins **7/9** sensitive envs — e.g. `InvertedPendulum` **100.0%** vs **1.2%**, `Humanoid` **28.7%** vs **7.5%**, `Hopper` **20.2%** vs **9.6%**, `Walker2d` **18.5%** vs **0.0%** | Strong on smooth dynamics / noise |
+| **Obs noise 0.05** | `InvertedPendulum` **100%** vs **59%**; `Ant` **48.6%** vs **36.1%**; `Pusher` **-39.6** vs **-80.8** | `Humanoid` TQC **73.9%** vs HL **5.7%** (~**13×**); `Walker2d` SAC **79.5%** vs HL **39.0%** |
+| **HL v1 vs v2 on Ant** (300 steps, seeds 0–2) | HL v2 **56.1%** / **91.2%** (noise / combined); HL v1 collapses (**3.3%** / **17.7%**) | SAC **61.7%** / **91.7%** — HL v2 matches SAC where v1 fails |
+
+## Core Finding 2 — Causal Code-Block Ablation & Blind-Seed Audit
+
+See `assets/figures/fig2_ablation_heatmap.png`.
+
+| Archetype | Example | Evidence |
+|-----------|---------|----------|
+| **Tight-coupled core** | `Walker2d` (**976 B** gzip) | Every knockout collapses nominal and OOD |
+| **Hidden OOD insurance** | `HalfCheetah` `recovery_flipped` | Nominal Δ = **0**; OOD mean Δ = **-1,608** |
+| **Nominal-overfitting patch** | `Ant` `landing_cap` | Blind seeds **100–109**: nominal **+103.7**; 7-OOD mean **+179.1** vs SAC **3772.3** vs HL-knockout **4033.7**; **+389.3** on **9/10** Exp 2 shift seeds |
+
+## Core Finding 3 — Why Naive Post-Hoc Fixes Fail (Exp 4)
+
+See `assets/figures/fig6_ood_repair.png`.
+
+- Uniform observation EMA (**α = 0.7**) cuts return **23%–91%** vs **original HL v2 blind nominal** across four envs (phase lag on velocity/contact thresholds). Only **Ant** **α = 0.7** beats SAC on noise (**4,060** vs **2,680**) and combined (**6,551** vs **5,808**).
+- Cheap **8-iteration** Flash OOD-HL refinement does not beat frontier HL v2 on blind harsh OOD mean returns: **Ant** **3865.6** vs **3854.6**; **Walker2d** **2371.7** vs **2686.3**. OOD robustness must be co-designed during frontier synthesis.
+
+## Core Finding 4 — Compression & Joint-Solver MI (Exp 3)
+
+See `assets/figures/fig4_compression_mi_matrix.png`.
+
+- **11×11** alpha-renamed gzip / LZMA: lowest NCD **`InvertedPendulum ↔ InvertedDoublePendulum`** (**0.502** gzip / **0.434** LZMA); highest MI **`Humanoid ↔ HumanoidStandup`** (**217 B** / **340 B** LZMA) and **`Humanoid ↔ Ant`** (**173 B** / **276 B**); legged locomotion vs `InvertedPendulum` NCD **0.935–0.937**.
+- Empirical joint-solver MI **`|A|+|B|-|AB|`** on cheap models: ~**35–40 B** gzip header bias, single-run variance (**normalized_mi 1.23–1.68 > 1**), weak-model failure on `InvertedDoublePendulum`.
+
+## Quick reproduction
 
 ```bash
 pip install -e ".[dev]"
-sudo apt-get install -y libegl1 libopengl0  # envpool import on Linux
-```
-
-## Pinned Deep RL checkpoints (all 11, HF verified)
-
-| Environment | Minari repo | Zip filename |
-|-------------|-------------|--------------|
-| Ant-v5 | `farama-minari/Ant-v5-SAC-medium` | `ant-v5-SAC-medium.zip` |
-| HalfCheetah-v5 | `farama-minari/HalfCheetah-v5-TQC-expert` | `halfcheetah-v5-TQC-expert.zip` |
-| Hopper-v5 | `farama-minari/Hopper-v5-SAC-expert` | `hopper-v5-SAC-expert.zip` |
-| Humanoid-v5 | `farama-minari/Humanoid-v5-TQC-expert` | `humanoid-v5-TQC-expert.zip` |
-| HumanoidStandup-v5 | `farama-minari/HumanoidStandup-v5-SAC-expert` | `humanoidstandup-v5-SAC-expert.zip` |
-| InvertedDoublePendulum-v5 | `farama-minari/InvertedDoublePendulum-v5-SAC-expert` | `inverteddoublependulum-v5-sac-expert.zip` |
-| InvertedPendulum-v5 | `farama-minari/InvertedPendulum-v5-SAC-expert` | `invertedpendulum-v5-sac-expert.zip` |
-| Pusher-v5 | `farama-minari/Pusher-v5-SAC-expert` | `pusher-v5-SAC-expert.zip` |
-| Reacher-v5 | `farama-minari/Reacher-v5-SAC-expert` | `reacher-v5-SAC-expert.zip` |
-| Swimmer-v5 | `farama-minari/Swimmer-v5-SAC-expert` | `swimmer-v5-sac-expert.zip` |
-| Walker2d-v5 | `farama-minari/Walker2d-v5-SAC-expert` | `walker2d-v5-SAC-expert.zip` |
-
-Capital-`SAC` zips are pinned where duplicates exist (Ant, Hopper, Pusher, Reacher, Walker2d). `HumanoidStandup-v5` Minari policies use the first 45 observation dims (legacy Minari obs) while HL v2 uses the full Gymnasium v5 vector.
-
-## Quickstart
-
-```bash
+sudo apt-get install -y libegl1 libopengl0   # envpool on Linux
 python scripts/run_exp1_ood.py --envs all11 --output-dir results/exp1 --seeds 0 1 2
 python scripts/run_exp2_ablation.py --output-dir results/exp2
-python scripts/run_exp3a_compression_matrix.py --output-dir results/exp3a
-python scripts/run_exp1_lbg_ant.py --lbg-dir /path/to/learning-beyond-gradients --output-dir results/lbg_ant
+python scripts/run_exp3a_compression_matrix.py --output-dir results/exp3a --with-lzma
+python scripts/run_exp4_ood_repair.py --output-dir results/exp4 --run-4a --run-4b
 python scripts/plot_results.py --exp1-dir results/exp1 --exp2-dir results/exp2 --exp3a-dir results/exp3a --output-dir results/figures
 pytest -q
 ```
 
-LBG Ant policies live under `<lbg_dir>/mujoco/ant/` (`RhythmicAntAgent`, `AntMPCPolicy`).
-
-## Figures
-
-| Figure | Script |
-|--------|--------|
-| `fig1_ood_cliff` | per-env OOD retention curves |
-| `fig2_ablation_pareto` / `fig2_ablation_heatmap` | MVP ablation (3 envs) |
-| `fig3_mujoco11_ood_summary` | 11-env HL v2 vs DRL snapshot |
-| `fig4_compression_mi_matrix` | Exp 3A gzip MI (alpha-renamed sources) |
+Replot Fig 6 without rollouts: `python scripts/run_exp4_ood_repair.py --output-dir results/exp4 --replot-only`

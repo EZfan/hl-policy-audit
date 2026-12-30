@@ -48,15 +48,106 @@ def test_train_test_ood_disjoint():
 
 def test_compile_refined_hl_batch_policy():
     code = """
+import numpy as np
+import math
 class RefinedHLPolicy:
     def __call__(self, obs, step):
-        import numpy as np
-        return np.zeros((obs.shape[0], 1))
+        return np.zeros((obs.shape[0], 1)) * math.sqrt(1.0)
 """
-    code_ok = code.replace("import numpy as np\n        ", "")
-    pol = compile_refined_hl(code_ok, "Ant-v5")
+    pol = compile_refined_hl(code, "Ant-v5")
     out = pol(np.zeros(4), 0)
     assert out.shape == (1,)
+
+
+def test_compile_refined_hl_rejects_os():
+    import pytest
+
+    bad = "import os\nclass RefinedHLPolicy:\n    def __call__(self, obs, step):\n        return np.zeros((obs.shape[0], 1))\n"
+    with pytest.raises(ValueError, match="import not allowed"):
+        compile_refined_hl(bad, "Ant-v5")
+
+
+def test_refine_compile_error_feeds_llm(monkeypatch):
+    bad = """```python
+import os
+class RefinedHLPolicy:
+    def __call__(self, obs, step):
+        return np.zeros((obs.shape[0], 1))
+```"""
+    monkeypatch.setattr(
+        "hl_audit.ood_repair.mean_return",
+        lambda *a, **k: 100.0,
+    )
+    monkeypatch.setattr("hl_audit.ood_repair.policy_call_source", lambda e: "pass")
+    user_prompts: list[str] = []
+
+    class Spy:
+        def __init__(self) -> None:
+            self.rounds = 0
+
+        def complete(self, messages, *, temperature=None):
+            del temperature
+            for m in messages:
+                if m["role"] == "user":
+                    user_prompts.append(m["content"])
+            self.rounds += 1
+            return bad, {}
+
+    rr = refine_hl_policy(Spy(), "Ant-v5", iterations=2, max_steps=10)
+    assert rr.kept_original
+    assert rr.original_train_mean == 100.0
+    assert any("COMPILE/RUNTIME ERROR" in p and "import not allowed" in p for p in user_prompts)
+
+
+def test_refine_best_mean_initialized_to_original(monkeypatch):
+    """Worse candidate must not replace original."""
+    worse = """```python
+class RefinedHLPolicy:
+    def __call__(self, obs, step):
+        return np.zeros((obs.shape[0], 1))
+```"""
+    train_calls = {"n": 0}
+
+    def fake_mean(env_id, policy, condition, seeds, *, max_steps, train=False):
+        del env_id, policy, condition, seeds, max_steps
+        if train:
+            train_calls["n"] += 1
+            if train_calls["n"] <= len(EXP4B_TRAIN_CONDITIONS):
+                return 96.0
+            return 50.0
+        return 10.0
+
+    monkeypatch.setattr("hl_audit.ood_repair.mean_return", fake_mean)
+    monkeypatch.setattr("hl_audit.ood_repair.policy_call_source", lambda e: "pass")
+
+    class OneShot:
+        def complete(self, messages, *, temperature=None):
+            del messages, temperature
+            return worse, {}
+
+    rr = refine_hl_policy(OneShot(), "Ant-v5", iterations=1, max_steps=10)
+    assert rr.kept_original
+    assert rr.original_train_mean == 96.0
+    assert rr.train_scores["nominal"] == 96.0
+
+
+def test_ema_rows_from_json():
+    from hl_audit.ood_repair import ema_rows_from_json
+
+    payload = {
+        "ema": [
+            {
+                "env": "Ant-v5",
+                "alpha": 1.0,
+                "condition": "nominal",
+                "mean_return": 1.0,
+                "retention_pct": 100.0,
+                "policy": "hl_v2_ema_1.0",
+            }
+        ]
+    }
+    rows = ema_rows_from_json(payload)
+    assert len(rows) == 1 and rows[0].env == "Ant-v5"
 
 
 def test_refine_loop_nominal_floor_and_no_test_leakage(monkeypatch):

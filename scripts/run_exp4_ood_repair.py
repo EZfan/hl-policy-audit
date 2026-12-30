@@ -19,6 +19,7 @@ from hl_audit.ood_repair import (
     MAX_STEPS_4A,
     compile_refined_hl,
     deep_rl,
+    ema_rows_from_json,
     hl_original,
     mean_retention_matrix,
     policy_4a_repair,
@@ -39,6 +40,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--api-key-env", default="OPENROUTER_API_KEY")
     p.add_argument("--api-base", default=None)
     p.add_argument("--max-steps", type=int, default=MAX_STEPS_4A)
+    p.add_argument(
+        "--replot-only",
+        action="store_true",
+        help="Rebuild fig6 from exp4a_results.json and exp4b_blind_retention.json (no rollouts)",
+    )
     return p.parse_args()
 
 
@@ -85,10 +91,26 @@ def blind_compare(
     return summary
 
 
+def _replot_fig6(args: argparse.Namespace) -> None:
+    exp4a_path = args.output_dir / "exp4a_results.json"
+    if not exp4a_path.is_file():
+        raise SystemExit(f"Missing {exp4a_path} for --replot-only")
+    payload = json.loads(exp4a_path.read_text(encoding="utf-8"))
+    ema_rows = ema_rows_from_json(payload)
+    blind_path = args.output_dir / "exp4b_blind_retention.json"
+    blind = json.loads(blind_path.read_text(encoding="utf-8")) if blind_path.is_file() else []
+    include_4b = any("repair_4b_mean_retention_pct" in row for row in blind)
+    plot_fig6_ood_repair(ema_rows, blind, args.output_dir, include_4b=include_4b)
+    print(json.dumps({"replot": str(args.output_dir), "ema_rows": len(ema_rows), "blind_envs": len(blind)}, indent=2))
+
+
 def main() -> None:
     args = parse_args()
+    if args.replot_only:
+        _replot_fig6(args)
+        return
     if not args.run_4a and not args.run_4b:
-        raise SystemExit("Pass --run-4a and/or --run-4b")
+        raise SystemExit("Pass --run-4a and/or --run-4b, or --replot-only")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     ema_rows = []
     refine_by_env = {}
@@ -128,6 +150,8 @@ def main() -> None:
                     "env": env_id,
                     "kept_original": rr.kept_original,
                     "train_scores": rr.train_scores,
+                    "original_train_scores": rr.original_train_scores,
+                    "original_train_mean": rr.original_train_mean,
                     "test_scores": rr.test_scores,
                     "iterations": [
                         {

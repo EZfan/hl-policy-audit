@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import math
 import textwrap
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -131,6 +132,14 @@ def mean_return(
     return float(np.mean(returns)) if returns else float("nan")
 
 
+def hl_v2_blind_nominal(env_id: str, seeds: list[int], *, max_steps: int) -> float:
+    return mean_return(env_id, hl_original(env_id), "nominal", seeds, max_steps=max_steps)
+
+
+def retention_vs_hl_nominal(hl_nominal: float, ood_return: float) -> float:
+    return retention_pct(hl_nominal, ood_return)
+
+
 def retention_pct(nominal: float, ood: float) -> float:
     if nominal == 0:
         return float("nan")
@@ -212,10 +221,9 @@ def run_ema_sweep(*, seeds: list[int], max_steps: int) -> list[EMARow]:
     for env_id in EMA_ENVS:
         base = hl_original(env_id)
         drl = deep_rl(env_id)
-        nom_drl = mean_return(env_id, drl, "nominal", seeds, max_steps=max_steps)
+        hl_nom_ref = hl_v2_blind_nominal(env_id, seeds, max_steps=max_steps)
         for alpha in EMA_ALPHAS:
             pol: PolicyFn = base if alpha >= 1.0 else EMAFilteredPolicy(base, alpha)
-            nom = mean_return(env_id, pol, "nominal", seeds, max_steps=max_steps)
             for cond in EXP4A_EMA_CONDITIONS:
                 mr = mean_return(env_id, pol, cond, seeds, max_steps=max_steps)
                 rows.append(
@@ -224,7 +232,7 @@ def run_ema_sweep(*, seeds: list[int], max_steps: int) -> list[EMARow]:
                         alpha,
                         cond,
                         mr,
-                        retention_pct(nom, mr),
+                        retention_vs_hl_nominal(hl_nom_ref, mr),
                         f"hl_v2_ema_{alpha}",
                     )
                 )
@@ -236,7 +244,7 @@ def run_ema_sweep(*, seeds: list[int], max_steps: int) -> list[EMARow]:
                     float("nan"),
                     cond,
                     mr,
-                    retention_pct(nom_drl, mr),
+                    retention_vs_hl_nominal(hl_nom_ref, mr),
                     "deep_rl",
                 )
             )
@@ -269,16 +277,31 @@ def policy_4a_repair(env_id: str, ema_rows: list[EMARow]) -> tuple[str, PolicyFn
 
 
 _FORBIDDEN = frozenset({"__import__", "open", "exec", "eval", "compile"})
+_ALLOWED_IMPORT_ROOTS = frozenset({"numpy", "math"})
+
+
+def _validate_refined_imports(tree: ast.AST) -> None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if root not in _ALLOWED_IMPORT_ROOTS:
+                    raise ValueError(f"import not allowed: {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.module is None or node.module.split(".")[0] not in _ALLOWED_IMPORT_ROOTS:
+                raise ValueError(f"import-from not allowed: {node.module}")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in _FORBIDDEN:
+                raise ValueError(f"forbidden call: {node.func.id}")
+        if isinstance(node, ast.Name) and node.id in _FORBIDDEN:
+            raise ValueError(f"forbidden name: {node.id}")
 
 
 def compile_refined_hl(code: str, env_id: str) -> PolicyFn:
+    del env_id
     tree = ast.parse(code)
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            raise ValueError("imports not allowed")
-        if isinstance(node, ast.Name) and node.id in _FORBIDDEN:
-            raise ValueError(f"forbidden {node.id}")
-    ns: dict[str, Any] = {"np": np, "numpy": np}
+    _validate_refined_imports(tree)
+    ns: dict[str, Any] = {"np": np, "numpy": np, "math": math}
     exec(compile(tree, "<refined_hl>", "exec"), ns, ns)
     for name in ("RefinedHLPolicy", "HLPolicy", "Policy"):
         if name in ns and callable(ns[name]):
@@ -307,6 +330,8 @@ class RefineResult:
     iterations: list[RefineIteration]
     train_scores: dict[str, float]
     test_scores: dict[str, float]
+    original_train_scores: dict[str, float] = field(default_factory=dict)
+    original_train_mean: float = 0.0
 
 
 def _refine_prompt(env_id: str, base_source: str, feedback: str) -> str:
@@ -314,7 +339,8 @@ def _refine_prompt(env_id: str, base_source: str, feedback: str) -> str:
         f"""
         You refine the Gymnasium MuJoCo HL v2 policy for `{env_id}`.
         The policy must be a batch class with `def __call__(self, obs: np.ndarray, step: int) -> np.ndarray`
-        where obs has shape (batch, obs_dim) and returns (batch, action_dim). Use numpy as np only.
+        where obs has shape (batch, obs_dim) and returns (batch, action_dim).
+        You may use `import numpy as np` or `import math` at module or method scope; `np` is pre-injected.
         Preserve nominal behavior while improving mild OOD robustness (smoothing, less brittle gates).
         Return ONLY ```python``` with a class named `RefinedHLPolicy`.
 
@@ -337,11 +363,16 @@ def refine_hl_policy(
 ) -> RefineResult:
     base_source = policy_call_source(env_id)
     original = hl_original(env_id)
-    baseline_nom = mean_return(env_id, original, "nominal", TRAIN_SEEDS_4B, max_steps=max_steps, train=True)
+    original_scores = {
+        c: mean_return(env_id, original, c, TRAIN_SEEDS_4B, max_steps=max_steps, train=True)
+        for c in EXP4B_TRAIN_CONDITIONS
+    }
+    baseline_nom = original_scores["nominal"]
+    original_mean = float(np.mean(list(original_scores.values())))
     floor = NOMINAL_FLOOR_RATIO * baseline_nom
     best_code = base_source
-    best_mean = float("-inf")
-    best_scores: dict[str, float] = {}
+    best_mean = original_mean
+    best_scores = dict(original_scores)
     kept_original = True
     records: list[RefineIteration] = []
     seen: dict[str, float] = {}
@@ -383,29 +414,56 @@ def refine_hl_policy(
                     kept_original = False
             else:
                 stagnant += 1
-        except Exception:
+        except Exception as exc:
             valid = False
             mean_train = None
             per_cond = {}
+            err_msg = f"COMPILE/RUNTIME ERROR: {exc}"
+            records.append(RefineIteration(it, code, False, mean_train, valid, per_cond))
+            messages.append({"role": "assistant", "content": text})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Dev train only (seeds 0-2). {err_msg}\n"
+                        f"Fix the error. Nominal floor={floor:.1f}, baseline mild-train mean={original_mean:.3f}."
+                    ),
+                }
+            )
+            stagnant += 1
+            continue
         records.append(RefineIteration(it, code, False, mean_train, valid, per_cond))
-        fb = f"mean_mild_train={mean_train}, per_condition={per_cond}, valid={valid}, floor={floor:.1f}"
+        fb = (
+            f"mean_mild_train={mean_train}, per_condition={per_cond}, valid={valid}, floor={floor:.1f}, "
+            f"baseline_original_mean={original_mean:.3f}, current_best_mean={best_mean:.3f}"
+        )
         messages.append({"role": "assistant", "content": text})
         messages.append({"role": "user", "content": f"Dev train only (seeds 0-2). {fb}\nImprove mild OOD without breaking nominal."})
 
     if kept_original:
         policy = original
         best_code = base_source
-        best_scores = {
-            c: mean_return(env_id, policy, c, TRAIN_SEEDS_4B, max_steps=max_steps, train=True)
-            for c in EXP4B_TRAIN_CONDITIONS
-        }
+        best_scores = dict(original_scores)
     else:
         policy = compile_refined_hl(best_code, env_id)
     test_scores = {
         c: mean_return(env_id, policy, c, BLIND_SEEDS, max_steps=max_steps, train=False)
         for c in EXP4B_TEST_CONDITIONS
     }
-    return RefineResult(env_id, best_code, kept_original, records, best_scores, test_scores)
+    return RefineResult(
+        env_id,
+        best_code,
+        kept_original,
+        records,
+        best_scores,
+        test_scores,
+        original_scores,
+        original_mean,
+    )
+
+
+def ema_rows_from_json(payload: dict) -> list[EMARow]:
+    return [EMARow(**row) for row in payload.get("ema", [])]
 
 
 def mean_retention_matrix(
@@ -416,13 +474,13 @@ def mean_retention_matrix(
     *,
     max_steps: int,
 ) -> float:
-    nom = mean_return(env_id, policy, "nominal", seeds, max_steps=max_steps)
+    hl_nom = hl_v2_blind_nominal(env_id, seeds, max_steps=max_steps)
     rets = []
     for c in conditions:
         if c == "nominal":
             continue
         mr = mean_return(env_id, policy, c, seeds, max_steps=max_steps)
-        rets.append(retention_pct(nom, mr))
+        rets.append(retention_vs_hl_nominal(hl_nom, mr))
     return float(np.mean(rets)) if rets else float("nan")
 
 
