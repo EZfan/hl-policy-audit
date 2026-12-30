@@ -115,7 +115,7 @@ def load_lbg_rhythmic_ant(lbg_dir: str) -> LBGStatefulPolicy:
     mod = _import_module_from_path("lbg_heuristic_ant", ant_dir / "heuristic_ant.py")
 
     def factory():
-        return mod.RhythmicAntAgent()
+        return mod.RhythmicAntAgent(mod.AntPolicyConfig())
 
     return LBGStatefulPolicy(factory)
 

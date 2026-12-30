@@ -12,8 +12,12 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from hl_audit.checkpoints import ALL11_ENVS, MVP_ENVS
+from hl_audit.compression_mi import MORPHOLOGY_ORDER, PairMetrics
+from hl_audit.figure_mi import plot_fig4_compression_mi
 
 OOD_CONDITIONS = ("ood_friction", "ood_mass", "ood_noise", "ood_combined")
+
+NEGATIVE_RETENTION_ENVS = frozenset({"Pusher-v5", "Reacher-v5"})
 
 
 FIG3_POINTS: list[tuple[str, float | None, str]] = [
@@ -61,6 +65,24 @@ def _values_equal(a: float, b: float) -> bool:
     return float(a) == float(b)
 
 
+def retention_ratio_pct(nom: float, ood: float, env: str) -> float | None:
+    """Policy retention (%); handles negative-reward envs without inverted ratios."""
+    if nom == 0:
+        return None
+    ratio = 100.0 * float(ood) / float(nom)
+    if env in NEGATIVE_RETENTION_ENVS or nom < 0:
+        if nom < 0 and ood < 0 and abs(ood) > abs(nom):
+            ratio = 100.0 * float(nom) / float(ood)
+        return float(np.clip(ratio, 0.0, 200.0))
+    return ratio
+
+
+def _nominal_baseline_file(pol_dir: Path, perturb: str) -> Path | None:
+    if perturb == "combined":
+        return _find_nominal_episode_file(pol_dir, "friction_scale")
+    return _find_nominal_episode_file(pol_dir, perturb)
+
+
 def _find_nominal_episode_file(pol_dir: Path, perturb: str) -> Path | None:
     """Match ``action_delay=0.jsonl`` as well as ``action_delay=0.0.jsonl``."""
     target = nominal_value(perturb)
@@ -78,7 +100,7 @@ def load_retention_curves(
     pol_dir = episodes_dir / env / pol
     if not pol_dir.is_dir():
         return [], [], [], []
-    nom_fp = _find_nominal_episode_file(pol_dir, perturb)
+    nom_fp = _nominal_baseline_file(pol_dir, perturb)
     nom_by_seed: dict[int, float] = {}
     if nom_fp is not None:
         with nom_fp.open(encoding="utf-8") as f:
@@ -96,9 +118,11 @@ def load_retention_curves(
             for line in f:
                 row = json.loads(line)
                 seed = int(row["seed"])
-                if seed not in nom_by_seed or nom_by_seed[seed] == 0:
+                if seed not in nom_by_seed:
                     continue
-                norms.append(100.0 * float(row["return"]) / nom_by_seed[seed])
+                r = retention_ratio_pct(nom_by_seed[seed], float(row["return"]), env)
+                if r is not None:
+                    norms.append(r)
         if not norms:
             continue
         m = float(np.mean(norms))
@@ -129,13 +153,12 @@ def mean_retention(episodes_dir: Path, env: str, pol: str, perturb: str, value: 
     pol_dir = episodes_dir / env / pol
     if not pol_dir.is_dir():
         return None
-    nom_fp = _find_nominal_episode_file(pol_dir, perturb)
+    nom_fp = _nominal_baseline_file(pol_dir, perturb)
     stress_fp = _episode_file(pol_dir, perturb, value)
-    if nom_fp is None or stress_fp is None:
-        if perturb == "combined":
-            stress_fp = pol_dir / "combined.jsonl"
-        if nom_fp is None or stress_fp is None or not stress_fp.exists():
-            return None
+    if perturb == "combined" and (stress_fp is None or not stress_fp.exists()):
+        stress_fp = pol_dir / "combined.jsonl"
+    if nom_fp is None or stress_fp is None or not stress_fp.exists():
+        return None
     nom: dict[int, float] = {}
     with nom_fp.open(encoding="utf-8") as f:
         for line in f:
@@ -146,8 +169,10 @@ def mean_retention(episodes_dir: Path, env: str, pol: str, perturb: str, value: 
         for line in f:
             row = json.loads(line)
             seed = int(row["seed"])
-            if seed in nom and nom[seed] != 0:
-                norms.append(100.0 * float(row["return"]) / nom[seed])
+            if seed in nom:
+                r = retention_ratio_pct(nom[seed], float(row["return"]), env)
+                if r is not None:
+                    norms.append(r)
     return float(np.mean(norms)) if norms else None
 
 
@@ -175,13 +200,19 @@ def plot_fig3_mujoco11_summary(exp1_dir: Path, out: Path) -> None:
         ax.axhline(100, color="gray", ls=":", lw=0.6)
         ax.set_title(title, fontsize=9)
         ax.set_xticks(x, [e.replace("-v5", "") for e in envs], rotation=55, ha="right", fontsize=7)
-        ax.set_ylim(0, max(120, ax.get_ylim()[1]))
+        finite = [float(r) for r in rets if r is not None and np.isfinite(r)]
+        ymax = max(120.0, (max(finite) * 1.08) if finite else 120.0)
+        ax.set_ylim(0, ymax)
         ax.grid(True, axis="y", alpha=0.2)
     axes_flat[-1].axis("off")
     handles, labels = axes_flat[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", ncol=2)
-    fig.suptitle("Fig 3 — MuJoCo-11 OOD retention summary (% of policy nominal)", y=1.02)
-    fig.tight_layout()
+    fig.suptitle(
+        "Fig 3 — MuJoCo-11 OOD retention (% of nominal; friction=1.0 baseline for Combined)",
+        fontsize=12,
+        y=0.995,
+    )
+    fig.legend(handles, labels, loc="upper center", ncol=2, bbox_to_anchor=(0.5, 0.965), frameon=False)
+    fig.tight_layout(rect=[0, 0, 1, 0.92])
     for ext in ("png", "pdf"):
         fig.savefig(out / f"fig3_mujoco11_ood_summary.{ext}", dpi=200, bbox_inches="tight")
     plt.close(fig)
@@ -219,46 +250,93 @@ def plot_exp1(exp1_dir: Path, out: Path) -> None:
     plt.close(fig)
 
 
+def _expand_limits(lo: float, hi: float, *, frac: float = 0.12) -> tuple[float, float]:
+    span = hi - lo
+    if span <= 0:
+        span = max(abs(hi), 1.0) * 0.25
+    pad = span * frac
+    return lo - pad, hi + pad
+
+
+def _scatter_label_offsets(xs: list[float], ys: list[float], frac: float = 0.018) -> list[tuple[float, float]]:
+    """Small deterministic offsets when numbered markers would overlap."""
+    offsets: list[tuple[float, float]] = []
+    xspan = max(xs) - min(xs) if xs else 1.0
+    yspan = max(ys) - min(ys) if ys else 1.0
+    xspan = xspan if xspan > 0 else 1.0
+    yspan = yspan if yspan > 0 else 1.0
+    for i, (x, y) in enumerate(zip(xs, ys, strict=True)):
+        ox, oy = 0.0, 0.0
+        for j in range(i):
+            if abs(x - xs[j]) < 0.02 * xspan and abs(y - ys[j]) < 0.02 * yspan:
+                oy += frac * yspan * (1 if i % 2 else -1)
+                ox += frac * xspan * (0.5 if i % 3 else -0.5)
+        offsets.append((ox, oy))
+    return offsets
+
+
 def plot_exp2(exp2_dir: Path, out: Path) -> None:
     rows = load_csv(exp2_dir / "exp2_ablation.csv")
     envs = [e for e in MVP_ENVS if any(r["env"] == e for r in rows)] or sorted({r["env"] for r in rows})
 
-    fig, axes = plt.subplots(1, len(envs), figsize=(5.5 * len(envs), 5.2), squeeze=False)
+    fig, axes = plt.subplots(1, len(envs), figsize=(5.8 * len(envs), 6.4), squeeze=False)
     for ax, env in zip(axes[0], envs, strict=True):
         sub = [r for r in rows if r["env"] == env and r["condition"] == "nominal"]
         full = next((r for r in sub if r["variant"] == "full"), None)
         full_ret = float(full["mean_return"]) if full else 0.0
         legend_entries: list[str] = []
         xs_all, ys_all = [], []
+        xf: float | None = None
         if full is not None:
-            xf = int(full["gzip_bytes"])
-            ax.scatter(xf, 0.0, c="black", s=120, marker="*", zorder=5)
-            ax.set_xlim(left=min(ax.get_xlim()[0], xf * 0.85), right=xf * 1.25)
-        idx = 1
-        for r in sorted(sub, key=lambda x: int(x["gzip_bytes"])):
-            if r["variant"] == "full":
-                continue
+            xf = float(int(full["gzip_bytes"]))
+            xs_all.append(xf)
+            ys_all.append(0.0)
+            ax.scatter(xf, 0.0, c="black", s=140, marker="*", zorder=5)
+        knockouts = [r for r in sorted(sub, key=lambda x: int(x["gzip_bytes"])) if r["variant"] != "full"]
+        for idx, r in enumerate(knockouts, start=1):
             name = r["variant"].replace("knockout_", "")
-            x = int(r["gzip_bytes"])
+            x = float(int(r["gzip_bytes"]))
             y = float(r["mean_return"]) - full_ret
             xs_all.append(x)
             ys_all.append(y)
-            ax.scatter(x, y, s=65, zorder=3)
-            ax.text(x, y, str(idx), fontsize=7, ha="center", va="center", color="white", fontweight="bold")
             legend_entries.append(f"{idx}: {name}")
-            idx += 1
+        ko_xs = [float(int(r["gzip_bytes"])) for r in knockouts]
+        ko_ys = [float(r["mean_return"]) - full_ret for r in knockouts]
+        offsets = _scatter_label_offsets(ko_xs, ko_ys)
+        for idx, (r, (ox, oy)) in enumerate(zip(knockouts, offsets, strict=True), start=1):
+            x = int(r["gzip_bytes"])
+            y = float(r["mean_return"]) - full_ret
+            ax.scatter(x, y, s=65, zorder=3)
+            ax.text(
+                x + ox,
+                y + oy,
+                str(idx),
+                fontsize=7,
+                ha="center",
+                va="center",
+                color="white",
+                fontweight="bold",
+            )
         if xs_all:
-            pad_x = (max(xs_all) - min(xs_all) + 1) * 0.25
-            pad_y = (max(ys_all) - min(ys_all) + 1e-3) * 0.35
-            ax.set_xlim(min(xs_all) - pad_x, max(xs_all) + pad_x)
-            ax.set_ylim(min(ys_all) - pad_y, max(ys_all) + pad_y)
+            xlo, xhi = _expand_limits(min(xs_all), max(xs_all))
+            ylo, yhi = _expand_limits(min(ys_all), max(ys_all))
+            ax.set_xlim(xlo, xhi)
+            ax.set_ylim(ylo, yhi)
         ax.axhline(0, color="k", linewidth=0.5)
         ax.set_title(env, fontsize=10)
         ax.set_xlabel("specialized gzip_bytes")
         ax.set_ylabel("Δ return vs full (nominal)")
-        ax.legend(legend_entries, fontsize=6, loc="center left", bbox_to_anchor=(1.02, 0.5), frameon=False)
-    fig.suptitle("Fig 2 — Ablation Pareto (numbered markers; legend off-panel)")
-    fig.subplots_adjust(right=0.78, wspace=0.45)
+        if legend_entries:
+            ax.legend(
+                legend_entries,
+                fontsize=6,
+                loc="upper center",
+                bbox_to_anchor=(0.5, -0.22),
+                ncol=2,
+                frameon=False,
+            )
+    fig.suptitle("Fig 2 — Ablation Pareto (numbered knockouts; ★ = full policy)", y=0.98)
+    fig.subplots_adjust(bottom=0.22, wspace=0.38, top=0.9)
     for ext in ("png", "pdf"):
         fig.savefig(out / f"fig2_ablation_pareto.{ext}", dpi=200, bbox_inches="tight")
     plt.close(fig)
@@ -331,11 +409,32 @@ def main() -> None:
     plot_fig3_mujoco11_summary(args.exp1_dir, args.output_dir)
     plot_exp2(args.exp2_dir, args.output_dir)
     if args.exp3a_dir:
-        for name in ("fig4_compression_mi_matrix.png", "fig4_compression_mi_matrix.pdf"):
-            src = args.exp3a_dir / name
-            if src.exists():
-                (args.output_dir / name).write_bytes(src.read_bytes())
+        plot_fig4_from_exp3a(args.exp3a_dir, args.output_dir)
     print(json.dumps({"figures": str(args.output_dir)}))
+
+
+def plot_fig4_from_exp3a(exp3a_dir: Path, out: Path) -> None:
+    from dataclasses import fields
+
+    from hl_audit.compression_mi import ncd
+
+    path = exp3a_dir / "exp3a_compression_matrix.json"
+    if not path.exists():
+        return
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    valid = {f.name for f in fields(PairMetrics)}
+    rows: list[dict] = []
+    for row in raw:
+        d = {k: v for k, v in row.items() if k in valid}
+        if "ncd_gzip_alpha" not in d and all(k in d for k in ("c_a_gzip_alpha", "c_b_gzip_alpha", "c_joint_gzip_alpha")):
+            d["ncd_gzip_alpha"] = ncd(d["c_a_gzip_alpha"], d["c_b_gzip_alpha"], d["c_joint_gzip_alpha"])
+        for name in ("ncd_gzip_alpha", "ncd_lzma", "ncd_lzma_alpha", "mi_lzma"):
+            if name not in d:
+                d[name] = float("nan")
+        rows.append(d)
+    pairs = [PairMetrics(**row) for row in rows]
+    order = list(MORPHOLOGY_ORDER)
+    plot_fig4_compression_mi(order, pairs, out)
 
 
 if __name__ == "__main__":

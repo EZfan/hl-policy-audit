@@ -180,9 +180,12 @@ class PairMetrics:
     c_b_gzip_alpha: int
     c_joint_gzip_alpha: int
     mi_gzip_alpha: float
+    ncd_gzip_alpha: float
     ncd_zlib: float
     mi_zlib: float
     mi_lzma: float
+    ncd_lzma: float
+    ncd_lzma_alpha: float
 
 
 def _corpus_for_env(env_id: str) -> tuple[bytes, bytes]:
@@ -214,6 +217,8 @@ def compute_pair_from_corpus(
     c_a_z, c_b_z = _zlib_len(raw_a), _zlib_len(raw_b)
     c_ab_l = sym_joint_len(raw_a, raw_b, "lzma")
     c_a_l, c_b_l = _lzma_len(raw_a), _lzma_len(raw_b)
+    c_a_la, c_b_la = _lzma_len(alpha_a), _lzma_len(alpha_b)
+    c_ab_la = sym_joint_len(alpha_a, alpha_b, "lzma")
     return PairMetrics(
         env_a=env_a,
         env_b=env_b,
@@ -226,9 +231,12 @@ def compute_pair_from_corpus(
         c_b_gzip_alpha=c_b_a,
         c_joint_gzip_alpha=c_ab_a,
         mi_gzip_alpha=mutual_information(c_a_a, c_b_a, c_ab_a),
+        ncd_gzip_alpha=ncd(c_a_a, c_b_a, c_ab_a),
         ncd_zlib=ncd(c_a_z, c_b_z, c_ab_z),
         mi_zlib=mutual_information(c_a_z, c_b_z, c_ab_z),
         mi_lzma=mutual_information(c_a_l, c_b_l, c_ab_l),
+        ncd_lzma=ncd(c_a_l, c_b_l, c_ab_l),
+        ncd_lzma_alpha=ncd(c_a_la, c_b_la, c_ab_la),
     )
 
 
@@ -241,20 +249,28 @@ def _jkey(a: str, b: str) -> tuple[str, str]:
     return (a, b) if a <= b else (b, a)
 
 
-def compute_matrix(envs: list[str] | None = None) -> list[PairMetrics]:
+def compute_matrix(envs: list[str] | None = None, *, with_lzma: bool = False) -> list[PairMetrics]:
     order = envs or list(MORPHOLOGY_ORDER)
     corpus = build_corpus(order)
     gzip_len = {e: (_gzip_len(corpus[e][0]), _gzip_len(corpus[e][1])) for e in order}
     zlib_len = {e: (_zlib_len(corpus[e][0]), _zlib_len(corpus[e][1])) for e in order}
+    lzma_len: dict[str, tuple[int, int]] | None = None
+    if with_lzma:
+        lzma_len = {e: (_lzma_len(corpus[e][0]), _lzma_len(corpus[e][1])) for e in order}
     keys = {_jkey(a, b) for a in order for b in order}
-    joint = {kind: {} for kind in ("gzip", "gzip_a", "zlib")}
+    joint_kinds = ("gzip", "gzip_a", "zlib", "lzma", "lzma_a") if with_lzma else ("gzip", "gzip_a", "zlib")
+    joint: dict[str, dict[tuple[str, str], int]] = {kind: {} for kind in joint_kinds}
     for a, b in keys:
         ra, aa = corpus[a][0], corpus[a][1]
         rb, ab = corpus[b][0], corpus[b][1]
         joint["gzip"][(a, b)] = sym_joint_len(ra, rb, "gzip")
         joint["gzip_a"][(a, b)] = sym_joint_len(aa, ab, "gzip")
         joint["zlib"][(a, b)] = sym_joint_len(ra, rb, "zlib")
+        if with_lzma:
+            joint["lzma"][(a, b)] = sym_joint_len(ra, rb, "lzma")
+            joint["lzma_a"][(a, b)] = sym_joint_len(aa, ab, "lzma")
 
+    nan = float("nan")
     out: list[PairMetrics] = []
     for env_a in order:
         for env_b in order:
@@ -266,6 +282,16 @@ def compute_matrix(envs: list[str] | None = None) -> list[PairMetrics]:
             c_a_z, _ = zlib_len[env_a]
             c_b_z, _ = zlib_len[env_b]
             c_ab_z = joint["zlib"][k]
+            if with_lzma and lzma_len is not None:
+                c_a_l, c_a_la = lzma_len[env_a]
+                c_b_l, c_b_la = lzma_len[env_b]
+                c_ab_l = joint["lzma"][k]
+                c_ab_la = joint["lzma_a"][k]
+                mi_lz = mutual_information(c_a_l, c_b_l, c_ab_l)
+                ncd_lz = ncd(c_a_l, c_b_l, c_ab_l)
+                ncd_lz_a = ncd(c_a_la, c_b_la, c_ab_la)
+            else:
+                mi_lz = ncd_lz = ncd_lz_a = nan
             out.append(
                 PairMetrics(
                     env_a=env_a,
@@ -279,9 +305,12 @@ def compute_matrix(envs: list[str] | None = None) -> list[PairMetrics]:
                     c_b_gzip_alpha=c_b_a,
                     c_joint_gzip_alpha=c_ab_a,
                     mi_gzip_alpha=mutual_information(c_a_a, c_b_a, c_ab_a),
+                    ncd_gzip_alpha=ncd(c_a_a, c_b_a, c_ab_a),
                     ncd_zlib=ncd(c_a_z, c_b_z, c_ab_z),
                     mi_zlib=mutual_information(c_a_z, c_b_z, c_ab_z),
-                    mi_lzma=float("nan"),
+                    mi_lzma=mi_lz,
+                    ncd_lzma=ncd_lz,
+                    ncd_lzma_alpha=ncd_lz_a,
                 )
             )
     return out
