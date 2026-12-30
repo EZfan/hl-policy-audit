@@ -14,9 +14,7 @@ from hl_audit.ablations import make_ablated_policy
 from hl_audit.baselines import DeepRLPolicy, HLV2Policy
 from hl_audit.compression_mi import policy_call_source
 from hl_audit.joint_synthesis import (
-    DEV_SEEDS,
     ChatClient,
-    build_chat_request_body,
     duplicate_feedback,
     extract_python_code,
     policy_canonical_hash,
