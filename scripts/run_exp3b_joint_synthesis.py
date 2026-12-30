@@ -67,9 +67,15 @@ def main() -> None:
             "pair_id": r.pair_id,
             "task_a": r.task_a,
             "task_b": r.task_b,
-            "solver_a_gzip": r.solver_a.complexity.gzip_bytes,
-            "solver_b_gzip": r.solver_b.complexity.gzip_bytes,
-            "solver_joint_gzip": r.solver_joint.complexity.gzip_bytes,
+            "solver_a_gzip": None
+            if r.solver_a.complexity is None
+            else r.solver_a.complexity.gzip_bytes,
+            "solver_b_gzip": None
+            if r.solver_b.complexity is None
+            else r.solver_b.complexity.gzip_bytes,
+            "solver_joint_gzip": None
+            if r.solver_joint.complexity is None
+            else r.solver_joint.complexity.gzip_bytes,
             "i_emp_gzip": r.i_emp_gzip,
             "normalized_mi": r.normalized_mi,
             "solver_a_passed": r.solver_a.passed,
