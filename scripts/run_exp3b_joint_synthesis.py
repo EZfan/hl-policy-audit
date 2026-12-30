@@ -26,6 +26,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-iters", type=int, default=12)
     p.add_argument("--min-iters", type=int, default=3)
     p.add_argument("--pair", default=None, help="Run a single pair id (default: all 3)")
+    p.add_argument("--restarts", type=int, default=1, help="Independent synthesis restarts per solver (pick shortest dev-passing)")
+    p.add_argument(
+        "--enable-reasoning",
+        action="store_true",
+        help="OpenRouter reasoning effort=low with max_tokens=2400 (default: reasoning off, max_tokens=900)",
+    )
     return p.parse_args()
 
 
@@ -36,6 +42,7 @@ def main() -> None:
         model=args.model,
         api_key_env=args.api_key_env,
         api_base=args.api_base,
+        enable_reasoning=args.enable_reasoning,
     )
     pairs = default_task_pairs()
     if args.pair:
@@ -54,6 +61,7 @@ def main() -> None:
             thresholds,
             max_iters=args.max_iters,
             min_iters=args.min_iters,
+            restarts=args.restarts,
         )
         results.append(res)
         (args.output_dir / f"{pair_id}_solver_A.py").write_text(res.solver_a.code, encoding="utf-8")
@@ -81,6 +89,15 @@ def main() -> None:
             "solver_a_passed": r.solver_a.passed,
             "solver_b_passed": r.solver_b.passed,
             "solver_joint_passed": r.solver_joint.passed,
+            "solver_a_dev_passed": r.solver_a.dev_passed,
+            "solver_b_dev_passed": r.solver_b.dev_passed,
+            "solver_joint_dev_passed": r.solver_joint.dev_passed,
+            "solver_a_heldout_mean": r.solver_a.heldout_mean,
+            "solver_b_heldout_mean": r.solver_b.heldout_mean,
+            "solver_joint_heldout_mean": r.solver_joint.heldout_mean,
+            "solver_a_heldout_passed": r.solver_a.heldout_passed,
+            "solver_b_heldout_passed": r.solver_b.heldout_passed,
+            "solver_joint_heldout_passed": r.solver_joint.heldout_passed,
         }
         for r in results
     ]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import math
 import os
@@ -17,7 +18,7 @@ from typing import Any, Callable, Protocol
 import gymnasium as gym
 import numpy as np
 
-from hl_audit.compression_mi import empirical_solver_mi, solver_complexity
+from hl_audit.compression_mi import canonicalize_source, empirical_solver_mi, solver_complexity
 from hl_audit.perturbations import stack_perturbations
 
 DEV_SEEDS = [0, 1, 2, 3, 4]
@@ -103,6 +104,11 @@ class SolverResult:
     complexity: Any
     iterations: list[IterationRecord] = field(default_factory=list)
     token_usage: dict[str, int] = field(default_factory=dict)
+    dev_passed: bool = False
+    dev_mean: float | None = None
+    heldout_mean: float | None = None
+    heldout_passed: bool = False
+    heldout_scores: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -118,7 +124,9 @@ class PairSynthesisResult:
 
 
 class ChatClient(Protocol):
-    def complete(self, messages: list[dict[str, str]]) -> tuple[str, dict[str, int]]: ...
+    def complete(
+        self, messages: list[dict[str, str]], *, temperature: float | None = None
+    ) -> tuple[str, dict[str, int]]: ...
 
 
 class OpenAICompatibleClient:
@@ -133,6 +141,7 @@ class OpenAICompatibleClient:
         api_base: str | None = None,
         api_base_env: str = "OPENROUTER_BASE_URL",
         timeout_s: float = 120.0,
+        enable_reasoning: bool = False,
     ) -> None:
         import urllib.error
         import urllib.request
@@ -144,8 +153,11 @@ class OpenAICompatibleClient:
         self.api_base = (api_base or os.environ.get(api_base_env) or "https://openrouter.ai/api/v1").rstrip("/")
         self.timeout_s = timeout_s
         self.is_openrouter = "openrouter.ai" in self.api_base
+        self.enable_reasoning = enable_reasoning
 
-    def complete(self, messages: list[dict[str, str]]) -> tuple[str, dict[str, int]]:
+    def complete(
+        self, messages: list[dict[str, str]], *, temperature: float | None = None
+    ) -> tuple[str, dict[str, int]]:
         if not self.api_key:
             raise RuntimeError("Missing API key for LLM client")
         last_error: str | None = None
@@ -154,6 +166,8 @@ class OpenAICompatibleClient:
                 model=self.model,
                 messages=messages,
                 is_openrouter=self.is_openrouter,
+                temperature=temperature if temperature is not None else 0.4,
+                enable_reasoning=self.enable_reasoning,
             )
             data = json.dumps(body).encode("utf-8")
             req = self._urllib_request.Request(
@@ -193,8 +207,10 @@ class MockChatClient:
         self._idx = 0
         self.calls = 0
 
-    def complete(self, messages: list[dict[str, str]]) -> tuple[str, dict[str, int]]:
-        del messages
+    def complete(
+        self, messages: list[dict[str, str]], *, temperature: float | None = None
+    ) -> tuple[str, dict[str, int]]:
+        del messages, temperature
         self.calls += 1
         if self._idx >= len(self._responses):
             text = self._responses[-1]
@@ -209,12 +225,44 @@ def build_chat_request_body(
     model: str,
     messages: list[dict[str, str]],
     is_openrouter: bool,
-    temperature: float = 0.2,
+    temperature: float = 0.4,
+    enable_reasoning: bool = False,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature}
     if is_openrouter:
-        body["reasoning"] = {"enabled": False}
+        if enable_reasoning:
+            body["reasoning"] = {"effort": "low"}
+            body["max_tokens"] = 2400
+        else:
+            body["reasoning"] = {"enabled": False}
+            body["max_tokens"] = 900
     return body
+
+
+def policy_canonical_hash(code: str) -> str:
+    digest = canonicalize_source(code, alpha_rename=True)
+    return hashlib.sha256(digest).hexdigest()
+
+
+def sampling_temperature(*, duplicate_streak: int, stagnant_rounds: int, base: float = 0.4) -> float:
+    temp = base
+    if duplicate_streak >= 2:
+        temp = max(temp, 0.9)
+    elif duplicate_streak >= 1:
+        temp = max(temp, 0.7)
+    if stagnant_rounds >= 3:
+        temp = max(temp, 0.9)
+    elif stagnant_rounds >= 2:
+        temp = max(temp, 0.7)
+    return temp
+
+
+def duplicate_feedback(dev_mean: float) -> str:
+    return (
+        "DUPLICATE REJECTED: your previous code was identical to an earlier attempt "
+        f"(dev_mean={dev_mean:.3f}). You MUST propose a structurally different control law "
+        "or substantially different gains/signs."
+    )
 
 
 def sanitize_llm_text(text: str) -> str:
@@ -494,7 +542,56 @@ def _feedback_prompts_contain_test_leak(messages: list[dict[str, str]]) -> bool:
     return False
 
 
-def synthesize_policy(
+def _heldout_score_rows(
+    source: str,
+    tasks: list[TaskSpec],
+    *,
+    joint: bool,
+    seeds: list[int] | None = None,
+) -> list[dict[str, Any]]:
+    seeds = seeds or TEST_SEEDS
+    rows: list[dict[str, Any]] = []
+    for seed in seeds:
+        if joint:
+            for t in tasks:
+                st = evaluate_policy_code(source, [t], seeds=[seed], joint=True)
+                rows.append({"seed": seed, "task_id": t.task_id, "return": st.mean_return})
+        else:
+            st = evaluate_policy_code(source, tasks, seeds=[seed], joint=False)
+            rows.append({"seed": seed, "task_id": tasks[0].task_id, "return": st.mean_return})
+    return rows
+
+
+def _finalize_solver(
+    name: str,
+    code: str,
+    records: list[IterationRecord],
+    tokens_total: dict[str, int],
+    tasks: list[TaskSpec],
+    *,
+    joint: bool,
+    thresholds: dict[str, float],
+) -> SolverResult:
+    pd, dev_stats = evaluate_on_seeds(code, tasks, joint=joint, thresholds=thresholds, seeds=DEV_SEEDS)
+    pt, test_stats = evaluate_on_seeds(code, tasks, joint=joint, thresholds=thresholds, seeds=TEST_SEEDS)
+    scores = _heldout_score_rows(code, tasks, joint=joint)
+    passed_both = pd and pt
+    return SolverResult(
+        name=name,
+        code=code,
+        passed=passed_both,
+        complexity=solver_complexity(code) if passed_both else None,
+        iterations=records,
+        token_usage=tokens_total,
+        dev_passed=pd,
+        dev_mean=dev_stats.mean_return,
+        heldout_mean=test_stats.mean_return,
+        heldout_passed=pt,
+        heldout_scores=scores,
+    )
+
+
+def _synthesize_policy_once(
     client: ChatClient,
     name: str,
     tasks: list[TaskSpec],
@@ -513,22 +610,63 @@ def synthesize_policy(
     best_code: str | None = None
     passing_assistant_text: str | None = None
     passing_dev_stats: RolloutStats | None = None
+    seen_hashes: dict[str, float] = {}
+    duplicate_streak = 0
+    stagnant_rounds = 0
+    last_dev_mean: float | None = None
 
     for it in range(max_iters):
-        text, usage = client.complete(messages)
+        temp = sampling_temperature(duplicate_streak=duplicate_streak, stagnant_rounds=stagnant_rounds)
+        text, usage = client.complete(messages, temperature=temp)
         for k, v in usage.items():
             tokens_total[k] = tokens_total.get(k, 0) + v
         code = extract_python_code(text)
+        code_hash = policy_canonical_hash(code)
+        if code_hash in seen_hashes:
+            duplicate_streak += 1
+            prev_mean = seen_hashes[code_hash]
+            records.append(
+                IterationRecord(
+                    phase="discovery",
+                    iteration=it,
+                    code=code,
+                    passed_dev=False,
+                    passed_test=False,
+                    passed=False,
+                    stats_dev=None,
+                    stats_test=None,
+                    prompt_tokens=usage["prompt_tokens"],
+                    completion_tokens=usage["completion_tokens"],
+                    error="duplicate",
+                )
+            )
+            messages.append({"role": "assistant", "content": text})
+            messages.append({"role": "user", "content": duplicate_feedback(prev_mean)})
+            continue
+
         err = None
         try:
             pd, dev_s = evaluate_on_seeds(
                 code, tasks, joint=joint, thresholds=thresholds, seeds=DEV_SEEDS
             )
             passed = pd
+            dev_mean = dev_s.mean_return
+            seen_hashes[code_hash] = dev_mean
         except Exception as exc:
             pd = passed = False
             dev_s = None
+            dev_mean = float("-inf")
             err = str(exc)
+            seen_hashes[code_hash] = dev_mean
+
+        if dev_mean > float("-inf"):
+            if last_dev_mean is None or dev_mean > last_dev_mean + 1e-6:
+                last_dev_mean = dev_mean
+                stagnant_rounds = 0
+            else:
+                stagnant_rounds += 1
+            duplicate_streak = 0
+
         records.append(
             IterationRecord(
                 phase="discovery",
@@ -560,7 +698,12 @@ def synthesize_policy(
 
     if best_code is None:
         last_code = records[-1].code if records else ""
-        return SolverResult(name, last_code, False, None, records, tokens_total)
+        fallback = last_code
+        if fallback:
+            return _finalize_solver(name, fallback, records, tokens_total, tasks, joint=joint, thresholds=thresholds)
+        return SolverResult(
+            name, "", False, None, records, tokens_total, dev_passed=False, heldout_passed=False
+        )
 
     messages.append({"role": "assistant", "content": passing_assistant_text or f"```python\n{best_code}\n```"})
     messages.append(
@@ -574,17 +717,49 @@ def synthesize_policy(
             ),
         }
     )
+    duplicate_streak = 0
+    stagnant_rounds = 0
     for mit in range(min_iters):
-        text, usage = client.complete(messages)
+        temp = sampling_temperature(duplicate_streak=duplicate_streak, stagnant_rounds=stagnant_rounds)
+        text, usage = client.complete(messages, temperature=temp)
         for k, v in usage.items():
             tokens_total[k] = tokens_total.get(k, 0) + v
         code = extract_python_code(text)
+        code_hash = policy_canonical_hash(code)
+        if code_hash in seen_hashes:
+            duplicate_streak += 1
+            records.append(
+                IterationRecord(
+                    phase="minimize",
+                    iteration=mit,
+                    code=code,
+                    passed_dev=False,
+                    passed_test=False,
+                    passed=False,
+                    stats_dev=None,
+                    stats_test=None,
+                    prompt_tokens=usage["prompt_tokens"],
+                    completion_tokens=usage["completion_tokens"],
+                    error="duplicate",
+                )
+            )
+            messages.append({"role": "assistant", "content": text})
+            messages.append({"role": "user", "content": duplicate_feedback(seen_hashes[code_hash])})
+            continue
+
         err = None
         try:
             pd, dev_s = evaluate_on_seeds(
                 code, tasks, joint=joint, thresholds=thresholds, seeds=DEV_SEEDS
             )
             passed = pd and len(code) < len(best_code)
+            seen_hashes[code_hash] = dev_s.mean_return
+            if last_dev_mean is None or dev_s.mean_return > last_dev_mean + 1e-6:
+                last_dev_mean = dev_s.mean_return
+                stagnant_rounds = 0
+            else:
+                stagnant_rounds += 1
+            duplicate_streak = 0
         except Exception as exc:
             pd = passed = False
             dev_s = None
@@ -622,12 +797,46 @@ def synthesize_policy(
             )
 
     assert not _feedback_prompts_contain_test_leak(messages)
+    return _finalize_solver(name, best_code, records, tokens_total, tasks, joint=joint, thresholds=thresholds)
 
-    pd, _dev_final = evaluate_on_seeds(best_code, tasks, joint=joint, thresholds=thresholds, seeds=DEV_SEEDS)
-    pt, _test_final = evaluate_on_seeds(best_code, tasks, joint=joint, thresholds=thresholds, seeds=TEST_SEEDS)
-    passed_final = pd and pt
-    complexity = solver_complexity(best_code) if passed_final else None
-    return SolverResult(name, best_code, passed_final, complexity, records, tokens_total)
+
+def _pick_restart_candidate(candidates: list[SolverResult]) -> SolverResult:
+    dev_passing = [c for c in candidates if c.dev_passed and c.code]
+    if dev_passing:
+        return min(dev_passing, key=lambda c: len(c.code))
+    return max(
+        candidates,
+        key=lambda c: (c.dev_mean if c.dev_mean is not None else float("-inf"), -len(c.code)),
+    )
+
+
+def synthesize_policy(
+    client: ChatClient,
+    name: str,
+    tasks: list[TaskSpec],
+    thresholds: dict[str, float],
+    *,
+    joint: bool = False,
+    max_iters: int = 12,
+    min_iters: int = 3,
+    restarts: int = 1,
+) -> SolverResult:
+    restarts = max(1, restarts)
+    candidates = [
+        _synthesize_policy_once(
+            client,
+            f"{name}_r{r}",
+            tasks,
+            thresholds,
+            joint=joint,
+            max_iters=max_iters,
+            min_iters=min_iters,
+        )
+        for r in range(restarts)
+    ]
+    picked = _pick_restart_candidate(candidates)
+    picked.name = name
+    return picked
 
 
 def synthesize_task_pair(
@@ -639,15 +848,30 @@ def synthesize_task_pair(
     *,
     max_iters: int = 12,
     min_iters: int = 3,
+    restarts: int = 1,
 ) -> PairSynthesisResult:
     th_a = {task_a.task_id: thresholds[task_a.task_id]}
     th_b = {task_b.task_id: thresholds[task_b.task_id]}
     th_joint = {task_a.task_id: thresholds[task_a.task_id], task_b.task_id: thresholds[task_b.task_id]}
     solver_a = synthesize_policy(
-        client, f"{pair_id}_solver_A", [task_a], th_a, joint=False, max_iters=max_iters, min_iters=min_iters
+        client,
+        f"{pair_id}_solver_A",
+        [task_a],
+        th_a,
+        joint=False,
+        max_iters=max_iters,
+        min_iters=min_iters,
+        restarts=restarts,
     )
     solver_b = synthesize_policy(
-        client, f"{pair_id}_solver_B", [task_b], th_b, joint=False, max_iters=max_iters, min_iters=min_iters
+        client,
+        f"{pair_id}_solver_B",
+        [task_b],
+        th_b,
+        joint=False,
+        max_iters=max_iters,
+        min_iters=min_iters,
+        restarts=restarts,
     )
     solver_joint = synthesize_policy(
         client,
@@ -657,15 +881,20 @@ def synthesize_task_pair(
         joint=True,
         max_iters=max_iters,
         min_iters=min_iters,
+        restarts=restarts,
     )
-    if (
-        solver_a.passed
-        and solver_b.passed
-        and solver_joint.passed
+    all_clear = (
+        solver_a.dev_passed
+        and solver_b.dev_passed
+        and solver_joint.dev_passed
+        and solver_a.heldout_passed
+        and solver_b.heldout_passed
+        and solver_joint.heldout_passed
         and solver_a.complexity is not None
         and solver_b.complexity is not None
         and solver_joint.complexity is not None
-    ):
+    )
+    if all_clear:
         sa = solver_a.complexity.gzip_bytes
         sb = solver_b.complexity.gzip_bytes
         sab = solver_joint.complexity.gzip_bytes
@@ -722,6 +951,11 @@ def pair_result_to_dict(result: PairSynthesisResult) -> dict[str, Any]:
             "name": sr.name,
             "code": sr.code,
             "passed": sr.passed,
+            "dev_passed": sr.dev_passed,
+            "dev_mean": sr.dev_mean,
+            "heldout_mean": sr.heldout_mean,
+            "heldout_passed": sr.heldout_passed,
+            "heldout_scores": sr.heldout_scores,
             "gzip_bytes": None if comp is None else comp.gzip_bytes,
             "source_bytes": None if comp is None else comp.source_bytes,
             "ast_nodes": None if comp is None else comp.ast_nodes,
@@ -751,7 +985,8 @@ def plot_fig5_joint_mi(results: list[PairSynthesisResult], output_dir: Path) -> 
         "mi": "#d62728",
     }
     labels = [r.pair_id for r in results]
-    x = np.arange(len(labels))
+    n_pairs = len(labels)
+    x = np.arange(n_pairs)
     width = 0.18
     fig, ax = plt.subplots(figsize=(11, 5.5))
 
@@ -760,21 +995,33 @@ def plot_fig5_joint_mi(results: list[PairSynthesisResult], output_dir: Path) -> 
             return float(sr.complexity.gzip_bytes)
         return None
 
+    bar_vals: list[float] = []
+    pending_na: list[tuple[float, float]] = []
     for i, r in enumerate(results):
         group_x = x[i]
-        vals = [
-            ("|solver(A)|", _bytes(r.solver_a), colors["a"], group_x - 1.5 * width),
-            ("|solver(B)|", _bytes(r.solver_b), colors["b"], group_x - 0.5 * width),
-            ("|solver(A,B)|", _bytes(r.solver_joint), colors["ab"], group_x + 0.5 * width),
-            ("I_emp(A;B)", r.i_emp_gzip, colors["mi"], group_x + 1.5 * width),
+        series = [
+            (colors["a"], group_x - 1.5 * width, _bytes(r.solver_a)),
+            (colors["b"], group_x - 0.5 * width, _bytes(r.solver_b)),
+            (colors["ab"], group_x + 0.5 * width, _bytes(r.solver_joint)),
+            (colors["mi"], group_x + 1.5 * width, r.i_emp_gzip),
         ]
-        pair_ok = r.i_emp_gzip is not None
-        if not pair_ok:
-            ax.text(group_x, 0.5, "N/A", ha="center", va="bottom", fontsize=9, color="#555555")
-        for _label, val, color, bx in vals:
+        group_has_any = any(v is not None for _, _, v in series)
+        for color, bx, val in series:
             if val is None:
+                pending_na.append((bx, group_x))
                 continue
-            ax.bar(bx, val, width=width, color=color, label=_label if i == 0 else None)
+            bar_vals.append(float(val))
+            ax.bar(bx, val, width=width, color=color)
+            ax.text(bx, val, f"{val:.0f}", ha="center", va="bottom", fontsize=7)
+        if not group_has_any:
+            pending_na.append((group_x, group_x))
+
+    ymax = max(bar_vals) if bar_vals else 1.0
+    ax.set_ylim(0, ymax * 1.24)
+    na_y = ymax * 0.04
+    for bx, _ in pending_na:
+        ax.text(bx, na_y, "N/A", ha="center", va="bottom", fontsize=8, color="#888888")
+    ax.set_xlim(-0.55, n_pairs - 0.45)
 
     handles = [
         plt.Rectangle((0, 0), 1, 1, color=colors["a"]),
