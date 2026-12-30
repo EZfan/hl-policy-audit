@@ -2,6 +2,26 @@
 
 We audit **Heuristic Learning (HL)**—LLM-synthesized programmatic control from Jiayi Weng’s [`beating-neural-nets`](https://github.com/Trinkle23897/beating-neural-nets) / envpool and [`learning-beyond-gradients`](https://github.com/jiayi-weng/learning-beyond-gradients)—against **Deep RL** (SAC/TQC) on **11 MuJoCo v5** environments (**5,280** rollout episodes), with causal block ablation, unsupervised compression, joint-solver MI, and OOD repair.
 
+## Why this audit
+
+Jiayi Weng’s Heuristic Learning showed frontier LLMs can synthesize small, readable Python controllers that match or beat Deep RL on nominal MuJoCo. Work in that line—and framing from Martin Ziqiao Ma ([@ziqiao_ma](https://x.com/ziqiao_ma))—treats synthesized code as a way to **audit** eval shortcuts and to probe task relatedness via compression and “shortest solver” mutual information.
+
+That is encouraging, but four questions were still open:
+
+1. Under **physical shifts** (mass, friction, observation noise, action delay), do code policies generalize better than Deep RL, or do they fail on different axes?
+2. Inside an LLM-written policy, which **blocks** encode real physics/OOD safety versus nominal-only patches?
+3. When a policy breaks OOD (e.g. noisy observations), can we **repair** it cheaply post-hoc—patch pruning, observation low-passing, or short OOD-aware HL refinement?
+4. Does **compressing** real HL policies recover morphology, and does **empirical joint-solver MI** behave reliably in practice?
+
+This repo runs controlled experiments on those four questions.
+
+## What we tested
+
+- **Exp 1 — OOD sweep (→ Core Finding 1):** 11 MuJoCo v5 envs under mass/friction/noise/delay/combined shifts; plus **Ant** HL v1 (fixed nominal-XML MPC) vs HL v2 reactive code vs SAC/TQC.
+- **Exp 2 — Causal ablation (→ Core Finding 2):** Knock out named code blocks on **Ant**, **HalfCheetah**, **Walker2d**; blind-seed checks for nominal-overfitting patches.
+- **Exp 3 — Compression & joint-solver MI (→ Core Finding 4):** 11×11 alpha-renamed policy NCD/MI; LLM joint-solver MI with measured biases and failure modes.
+- **Exp 4 — OOD repair (→ Core Finding 3):** Blind-seed patch pruning, EMA sweep on observations, and cheap OOD-aware HL refinement vs frontier HL v2 and Deep RL.
+
 ## Core Finding 1 — Paradigm-Dependent OOD Complementarity
 
 Not “code > neural” or “neural > code”: each paradigm wins different OOD axes.
