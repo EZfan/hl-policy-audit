@@ -7,8 +7,17 @@ from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.lines import Line2D
 
 from hl_audit.ood_repair import EMARow
+
+_TRAJ_ALPHAS = [1.0, 0.7, 0.5, 0.3]
+_ENDPOINT_LABEL_OFFSETS = [
+    (10, 8, -10, -8),
+    (-12, 10, 12, -10),
+    (10, -10, -10, 10),
+    (-12, -8, 10, 8),
+]
 
 
 def plot_fig6_ood_repair(
@@ -19,7 +28,7 @@ def plot_fig6_ood_repair(
     include_4b: bool = True,
 ) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(14.5, 6.2))
-    fig.subplots_adjust(wspace=0.30, top=0.72, bottom=0.12, left=0.07, right=0.98)
+    fig.subplots_adjust(wspace=0.30, top=0.76, bottom=0.12, left=0.07, right=0.98)
     ax_a, ax_b = axes
 
     env_colors = {
@@ -28,13 +37,13 @@ def plot_fig6_ood_repair(
         "Ant-v5": "#2ca02c",
         "HalfCheetah-v5": "#d62728",
     }
-    star_offsets = [(8, 8), (-10, 10), (10, -8), (-8, -10)]
-    alpha_offsets = [(6, 5), (-7, 6), (5, -6), (-6, -5)]
+    marker_sizes = [52, 40, 32, 24]
 
-    for idx, env_id in enumerate(sorted({r.env for r in ema_rows})):
+    env_ids = sorted({r.env for r in ema_rows})
+    for idx, env_id in enumerate(env_ids):
         color = env_colors.get(env_id, "#444444")
         traj: list[tuple[float, float, float]] = []
-        for alpha in [1.0, 0.7, 0.5, 0.3]:
+        for alpha in _TRAJ_ALPHAS:
             noise = next(
                 (r for r in ema_rows if r.env == env_id and r.alpha == alpha and r.condition == "obs_noise_0.05"),
                 None,
@@ -51,22 +60,40 @@ def plot_fig6_ood_repair(
             ax_a.plot(
                 xs,
                 ys,
-                "-o",
+                "-",
                 color=color,
                 label=env_id.replace("-v5", ""),
                 linewidth=1.6,
-                markersize=5,
+                zorder=3,
             )
-            for j, (a, ny, dx) in enumerate(traj):
-                ox, oy = alpha_offsets[j % len(alpha_offsets)]
-                ax_a.annotate(
-                    f"{a:g}",
-                    (dx, ny),
-                    fontsize=6,
-                    xytext=(ox, oy),
-                    textcoords="offset points",
+            for j, (dx, ny) in enumerate(zip(xs, ys, strict=True)):
+                ax_a.scatter(
+                    [dx],
+                    [ny],
+                    s=marker_sizes[j],
                     color=color,
+                    edgecolors="white",
+                    linewidths=0.4,
+                    zorder=4,
                 )
+            ox1, oy1, ox2, oy2 = _ENDPOINT_LABEL_OFFSETS[idx % len(_ENDPOINT_LABEL_OFFSETS)]
+            ax_a.annotate(
+                "α=1.0",
+                (xs[0], ys[0]),
+                fontsize=6,
+                xytext=(ox1, oy1),
+                textcoords="offset points",
+                color=color,
+            )
+            ax_a.annotate(
+                "α=0.3",
+                (xs[-1], ys[-1]),
+                fontsize=6,
+                xytext=(ox2, oy2),
+                textcoords="offset points",
+                color=color,
+            )
+
         drl_n = next(
             (r for r in ema_rows if r.env == env_id and r.policy == "deep_rl" and r.condition == "obs_noise_0.05"),
             None,
@@ -76,30 +103,43 @@ def plot_fig6_ood_repair(
             None,
         )
         if drl_n and drl_d:
-            sox, soy = star_offsets[idx % len(star_offsets)]
             ax_a.scatter(
                 [drl_d.retention_pct],
                 [drl_n.retention_pct],
                 marker="*",
-                s=140,
+                s=200,
                 color=color,
                 edgecolors="black",
                 linewidths=0.5,
                 zorder=5,
             )
-            ax_a.annotate(
-                "★",
-                (drl_d.retention_pct, drl_n.retention_pct),
-                fontsize=9,
-                xytext=(sox, soy),
-                textcoords="offset points",
-                ha="center",
-            )
 
     ax_a.set_xlabel("Return vs original HL v2 nominal — delay_1 (%)")
     ax_a.set_ylabel("Return vs original HL v2 nominal — obs_noise_0.05 (%)")
-    ax_a.set_title("Panel A — EMA noise vs delay (α: 1.0 → 0.3)", pad=8)
+    ax_a.set_title("Panel A — EMA noise vs delay (marker size: α 1.0 → 0.3)", pad=8)
     ax_a.grid(True, alpha=0.25)
+    xmin, xmax = ax_a.get_xlim()
+    ymin, ymax = ax_a.get_ylim()
+    dx = max((xmax - xmin) * 0.12, 5.0)
+    dy = max((ymax - ymin) * 0.14, 5.0)
+    ax_a.set_xlim(xmin - dx * 0.25, xmax + dx)
+    ax_a.set_ylim(ymin - dy * 0.2, ymax + dy)
+
+    handles_a, labels_a = ax_a.get_legend_handles_labels()
+    handles_a.append(
+        Line2D(
+            [0],
+            [0],
+            linestyle="none",
+            marker="*",
+            color="black",
+            markersize=12,
+            markerfacecolor="#888888",
+            label="Deep RL (delay, noise)",
+        )
+    )
+    labels_a.append("Deep RL (delay, noise)")
+    ax_a.legend(handles_a, labels_a, loc="upper right", fontsize=7.5, frameon=True, framealpha=0.92)
 
     if blind_summary:
         envs = [row["env"] for row in blind_summary]
@@ -129,7 +169,7 @@ def plot_fig6_ood_repair(
                     ax_b.text(
                         bar.get_x() + bar.get_width() / 2,
                         val + max(2.0, ymax * 0.02),
-                        f"{val:.0f}",
+                        f"{val:.1f}%",
                         ha="center",
                         va="bottom",
                         fontsize=7,
@@ -139,43 +179,9 @@ def plot_fig6_ood_repair(
         ax_b.set_title("Panel B — Blind OOD (seeds 100–109)", pad=8)
         ax_b.set_ylim(0, max(ymax * 1.22, 10.0))
         ax_b.grid(True, axis="y", alpha=0.25)
+        ax_b.legend(loc="upper right", fontsize=8, frameon=True, framealpha=0.92)
     else:
         ax_b.axis("off")
-
-    handles_a, labels_a = ax_a.get_legend_handles_labels()
-    if handles_a:
-        fig.legend(
-            handles_a,
-            labels_a,
-            loc="upper center",
-            bbox_to_anchor=(0.28, 0.98),
-            ncol=4,
-            frameon=False,
-            fontsize=8,
-            title="EMA trajectories (α 1.0→0.3)",
-            title_fontsize=8,
-        )
-    if blind_summary:
-        handles_b, labels_b = ax_b.get_legend_handles_labels()
-        fig.legend(
-            handles_b,
-            labels_b,
-            loc="upper center",
-            bbox_to_anchor=(0.76, 0.98),
-            ncol=2,
-            frameon=False,
-            fontsize=8,
-            title="Panel B policies",
-            title_fontsize=8,
-        )
-    fig.text(
-        0.28,
-        0.92,
-        "★ = Deep RL at (delay_1 %, noise %), both vs original HL v2 blind nominal",
-        ha="center",
-        fontsize=7,
-        color="#444444",
-    )
 
     fig.suptitle("Fig 6 — OOD repair audit (Exp 4)", fontsize=13, y=0.99)
     out_dir.mkdir(parents=True, exist_ok=True)

@@ -6,17 +6,19 @@ We audit **Heuristic Learning (HL)**—LLM-synthesized programmatic control from
 
 Not “code > neural” or “neural > code”: each paradigm wins different OOD axes.
 
-See `assets/figures/fig3_mujoco11_ood_summary.png` and `assets/figures/fig1_ood_cliff.png`.
+![MuJoCo-11 OOD summary](assets/figures/fig3_mujoco11_ood_summary.png)
+
+![OOD cliff](assets/figures/fig1_ood_cliff.png)
 
 | Axis | HL v2 (reactive code) | Deep RL (SAC/TQC) |
 |------|------------------------|-------------------|
-| **1-step action delay** | Wins **7/9** sensitive envs — e.g. `InvertedPendulum` **100.0%** vs **1.2%**, `Humanoid` **28.7%** vs **7.5%**, `Hopper` **20.2%** vs **9.6%**, `Walker2d` **18.5%** vs **0.0%** | Strong on smooth dynamics / noise |
+| **1-step action delay** | **HL v2 beats Deep RL on 6/11 environments** by absolute mean return under 1-step action delay — e.g. `InvertedPendulum` **100.0%** vs **1.2%**, `Humanoid` **28.7%** vs **7.5%**, `Hopper` **20.2%** vs **9.6%**, `Walker2d` **18.5%** vs **0.0%** | Strong on smooth dynamics / noise |
 | **Obs noise 0.05** | `InvertedPendulum` **100%** vs **59%**; `Ant` **48.6%** vs **36.1%**; `Pusher` **-39.6** vs **-80.8** | `Humanoid` TQC **73.9%** vs HL **5.7%** (~**13×**); `Walker2d` SAC **79.5%** vs HL **39.0%** |
 | **HL v1 vs v2 on Ant** (300 steps, seeds 0–2) | HL v2 **56.1%** / **91.2%** (noise / combined); HL v1 collapses (**3.3%** / **17.7%**) | SAC **61.7%** / **91.7%** — HL v2 matches SAC where v1 fails |
 
 ## Core Finding 2 — Causal Code-Block Ablation & Blind-Seed Audit
 
-See `assets/figures/fig2_ablation_heatmap.png`.
+![Ablation heatmap](assets/figures/fig2_ablation_heatmap.png)
 
 | Archetype | Example | Evidence |
 |-----------|---------|----------|
@@ -26,14 +28,14 @@ See `assets/figures/fig2_ablation_heatmap.png`.
 
 ## Core Finding 3 — Why Naive Post-Hoc Fixes Fail (Exp 4)
 
-See `assets/figures/fig6_ood_repair.png`.
+![OOD repair (Exp 4)](assets/figures/fig6_ood_repair.png)
 
 - Uniform observation EMA (**α = 0.7**) cuts return **23%–91%** vs **original HL v2 blind nominal** across four envs (phase lag on velocity/contact thresholds). Only **Ant** **α = 0.7** beats SAC on noise (**4,060** vs **2,680**) and combined (**6,551** vs **5,808**).
 - Cheap **8-iteration** Flash OOD-HL refinement does not beat frontier HL v2 on blind harsh OOD mean returns: **Ant** **3865.6** vs **3854.6**; **Walker2d** **2371.7** vs **2686.3**. OOD robustness must be co-designed during frontier synthesis.
 
 ## Core Finding 4 — Compression & Joint-Solver MI (Exp 3)
 
-See `assets/figures/fig4_compression_mi_matrix.png`.
+![Compression / MI matrix](assets/figures/fig4_compression_mi_matrix.png)
 
 - **11×11** alpha-renamed gzip / LZMA: lowest NCD **`InvertedPendulum ↔ InvertedDoublePendulum`** (**0.502** gzip / **0.434** LZMA); highest MI **`Humanoid ↔ HumanoidStandup`** (**217 B** / **340 B** LZMA) and **`Humanoid ↔ Ant`** (**173 B** / **276 B**); legged locomotion vs `InvertedPendulum` NCD **0.935–0.937**.
 - Empirical joint-solver MI **`|A|+|B|-|AB|`** on cheap models: ~**35–40 B** gzip header bias, single-run variance (**normalized_mi 1.23–1.68 > 1**), weak-model failure on `InvertedDoublePendulum`.
