@@ -1,13 +1,11 @@
 """Instrumented HL v2 policies with per-block ablation gates.
 
-When no blocks are disabled, delegates to envpool originals (bitwise equivalence).
-When blocks are disabled, recomputes with neutralized sections.
+Replica bodies mirror envpool logic; ablation flags neutralize named blocks.
 """
 
 from __future__ import annotations
 
 import numpy as np
-from envpool.mujoco.gym import heuristic as _hl
 
 from hl_audit.ablation.gate import (
     ANT_BLOCKS,
@@ -20,11 +18,8 @@ from hl_audit.ablation.gate import (
 class InstrumentedAnt:
     def __init__(self, gate: AblationGate | None = None) -> None:
         self.gate = gate or AblationGate()
-        self._ref = _hl.Ant()
 
     def __call__(self, obs: np.ndarray, step: int) -> np.ndarray:
-        if not self.gate.disabled:
-            return self._ref(obs, step)
         g = self.gate
         height, w, x, y, z = obs[:, :5].T
         h1, k1, h2, k2, h3, k3, h4, k4 = obs[:, 5:13].T
@@ -171,11 +166,8 @@ class InstrumentedAnt:
 class InstrumentedHalfCheetah:
     def __init__(self, gate: AblationGate | None = None) -> None:
         self.gate = gate or AblationGate()
-        self._ref = _hl.HalfCheetah()
 
     def __call__(self, obs: np.ndarray, step: int) -> np.ndarray:
-        if not self.gate.disabled:
-            return self._ref(obs, step)
         g = self.gate
         z, pitch, rh, rk, rf, fh, fk, _ = obs[:, :8].T
         vx, vz, omega, drh, drk, drf, dfh, dfk, dff = obs[:, 8:].T
@@ -216,29 +208,42 @@ class InstrumentedHalfCheetah:
             u[5] = -0.2247 * slow - 0.5563 * vz - 0.05852 * dfh - 0.1526 * dff - 20.72 * front
         elif phase == 2:
             u[0] = -3.189 + 9.55 * height + 0.8561 * fast
-            u[1] = -9.662 * height - 1.206 * vz + 1.308 * rh - 0.09982 * drh - 0.07033 * drk
+            u[1] = -9.662 * height - 1.206 * vz + 1.308 * rh - 0.09982 * drh
+            u[1] -= 0.07033 * drk
             u[2] = -17 * height - 2.641 * spin - 0.2209 * drh
-            u[3] = 0.1695 * slow - 19.55 * height - 2.222 * rk - 3.643 * fh - 0.1346 * dfh - 3.281 * fast
+            u[3] = 0.1695 * slow - 19.55 * height - 2.222 * rk - 3.643 * fh
+            u[3] -= 0.1346 * dfh - 3.281 * fast
             u[4] = 1.565 + 9.01 * height - 0.1015 * dff
-            u[5] = -0.08846 * slow + 1.071 * fh + 0.2262 * fk + 0.05974 * drh + 0.06801 * drf
+            u[5] = -0.08846 * slow + 1.071 * fh + 0.2262 * fk + 0.05974 * drh
+            u[5] += 0.06801 * drf
         elif phase == 3:
-            u[0] = -0.2133 * slow + 5.325 * lean - 0.09568 * dfh - 0.06141 * dfk
-            u[1] = 0.09606 * slow - 18.7 * height - 0.5151 * spin - 0.1266 * drk - 0.03823 * dff
-            u[2] = -2.295 + 0.6633 * vz + 0.338 * spin - 0.06714 * dfh + 14.23 * rear
-            u[3] = 2.835 - 0.1481 * slow - 9.835 * height + 4.936 * lean - 0.1711 * dfh + 0.03095 * dfk
-            u[4] = 1.111 - 0.05404 * slow + 20.81 * height - 11.49 * lean + 0.5741 * spin - 0.08108 * dfk + 32.58 * rear + 20.66 * front
-            u[5] = 7.96 * lean + 0.412 * spin + 0.04751 * drh + 0.09868 * dfh + 16.62 * rear - 10.7 * front - 2.956 * fast
+            u[0] = -0.2133 * slow + 5.325 * lean - 0.09568 * dfh
+            u[0] -= 0.06141 * dfk
+            u[1] = 0.09606 * slow - 18.7 * height - 0.5151 * spin
+            u[1] -= 0.1266 * drk - 0.03823 * dff
+            u[2] = -2.295 + 0.6633 * vz + 0.338 * spin - 0.06714 * dfh
+            u[2] += 14.23 * rear
+            u[3] = 2.835 - 0.1481 * slow - 9.835 * height + 4.936 * lean
+            u[3] -= 0.1711 * dfh + 0.03095 * dfk
+            u[4] = 1.111 - 0.05404 * slow + 20.81 * height - 11.49 * lean
+            u[4] += 0.5741 * spin - 0.08108 * dfk + 32.58 * rear + 20.66 * front
+            u[5] = 7.96 * lean + 0.412 * spin + 0.04751 * drh + 0.09868 * dfh
+            u[5] += 16.62 * rear - 10.7 * front - 2.956 * fast
         elif phase == 4:
             u[0] = 2.064 + 9.349 * height - 0.4639 * vz
-            u[1] = -2.806 + 0.3058 * slow - 18.72 * height + 1.07 * vz - 0.5021 * spin - 0.08624 * dfh + 8.45 * front - 3.579 * fast
-            u[2] = -0.1839 * slow + 28.52 * height + 0.4866 * vz + 0.4052 * spin + 1.372 * fh - 0.1937 * drh + 17.07 * rear
-            u[3] = 1.142 - 37.01 * height + 17.15 * lean - 5.932 * fh - 0.5855 * fk - 4.124 * rear
+            u[1] = -2.806 + 0.3058 * slow - 18.72 * height + 1.07 * vz
+            u[1] -= 0.5021 * spin - 0.08624 * dfh + 8.45 * front - 3.579 * fast
+            u[2] = -0.1839 * slow + 28.52 * height + 0.4866 * vz
+            u[2] += 0.4052 * spin + 1.372 * fh - 0.1937 * drh + 17.07 * rear
+            u[3] = 1.142 - 37.01 * height + 17.15 * lean - 5.932 * fh
+            u[3] -= 0.5855 * fk - 4.124 * rear
             u[4] = -0.123 * slow - 0.1491 * dfk + 6.299 * rear
             u[5] = 0.06974 - 0.02544 * dfk + 11.7 * rear - 10.58 * front
         else:
             u[0] = 5.484 + 17.47 * lean - 0.8835 * vz + 2.907 * rk - 2.188 * rf
             u[0] -= 0.1691 * drh + 0.1445 * drk - 9.288 * rear
-            u[1] = -16.05 * height - 6.144 * lean - 1.885 * rk - 1.658 * fh - 0.01697 * drh + 0.09005 * drk - 2.342 * fast
+            u[1] = -16.05 * height - 6.144 * lean - 1.885 * rk - 1.658 * fh
+            u[1] -= 0.01697 * drh + 0.09005 * drk - 2.342 * fast
             u[2] = 0.0915 * slow + 24.72 * height + 5.791 * lean - 1.755 * vz - 3.1 * rf
             u[3] = -13.29 * height + 6.436 * lean - 2.809 * fh
             u[4] = -5.084 + 0.1945 * slow + 19.5 * height - 4.108 * lean + 0.6037 * vz - 0.5706 * spin - 0.109 * dfk
@@ -271,11 +276,8 @@ class InstrumentedHalfCheetah:
 class InstrumentedWalker2d:
     def __init__(self, gate: AblationGate | None = None) -> None:
         self.gate = gate or AblationGate()
-        self._ref = _hl.Walker2d()
 
     def __call__(self, obs: np.ndarray, step: int) -> np.ndarray:
-        if not self.gate.disabled:
-            return self._ref(obs, step)
         g = self.gate
         z, pitch = obs[:, :2].T
         vx, vz, spin = obs[:, 8:11].T

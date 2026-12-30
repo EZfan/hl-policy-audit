@@ -54,7 +54,7 @@ def main() -> None:
         for variant_name, disabled in ablation_variants(env_id):
             policy_obj = make_ablated_policy(env_id, disabled)
             policy = BatchPolicy(policy_obj)
-            stats = measure_complexity(policy_obj, tuple(sorted(disabled)))
+            stats = measure_complexity(env_id, tuple(sorted(disabled)))
             for cond_name in args.conditions:
                 cfg = EXP2_CONDITIONS[cond_name]
                 returns = []

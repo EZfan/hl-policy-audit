@@ -6,11 +6,14 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-from collections import defaultdict
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+
+from hl_audit.checkpoints import MVP_ENVS
+
+OOD_CONDITIONS = ("ood_friction", "ood_mass", "ood_noise", "ood_combined")
 
 
 def parse_args() -> argparse.Namespace:
@@ -36,56 +39,84 @@ def ci95(values: list[float]) -> tuple[float, float]:
     return m - half, m + half
 
 
+def nominal_value(perturb: str) -> float:
+    if perturb == "obs_noise_std":
+        return 0.0
+    if perturb == "action_delay":
+        return 0.0
+    return 1.0
+
+
+def load_retention_curves(
+    episodes_dir: Path, env: str, pol: str, perturb: str
+) -> tuple[list[float], list[float], list[float], list[float]]:
+    """Per-perturbation value: mean retention % and 95% CI bounds across seeds."""
+    pol_dir = episodes_dir / env / pol
+    if not pol_dir.is_dir():
+        return [], [], [], []
+    nom_fp = pol_dir / f"{perturb}={nominal_value(perturb)}.jsonl"
+    nom_by_seed: dict[int, float] = {}
+    if nom_fp.exists():
+        with nom_fp.open(encoding="utf-8") as f:
+            for line in f:
+                row = json.loads(line)
+                nom_by_seed[int(row["seed"])] = float(row["return"])
+    xs, ym, ylo, yhi = [], [], [], []
+    for fp in sorted(pol_dir.glob(f"{perturb}=*.jsonl")):
+        val_str = fp.stem.split("=", 1)[1]
+        val = float(val_str)
+        if val == nominal_value(perturb):
+            continue
+        norms: list[float] = []
+        with fp.open(encoding="utf-8") as f:
+            for line in f:
+                row = json.loads(line)
+                seed = int(row["seed"])
+                if seed not in nom_by_seed or nom_by_seed[seed] == 0:
+                    continue
+                norms.append(100.0 * float(row["return"]) / nom_by_seed[seed])
+        if not norms:
+            continue
+        m = float(np.mean(norms))
+        lo, hi = ci95(norms)
+        xs.append(val)
+        ym.append(m)
+        ylo.append(lo)
+        yhi.append(hi)
+    order = np.argsort(xs)
+    xs = [xs[i] for i in order]
+    ym = [ym[i] for i in order]
+    ylo = [ylo[i] for i in order]
+    yhi = [yhi[i] for i in order]
+    return xs, ym, ylo, yhi
+
+
 def plot_exp1(exp1_dir: Path, out: Path) -> None:
-    summary = load_csv(exp1_dir / "exp1_summary.csv")
-    # Recompute seed-level retention from jsonl if present
     episodes_dir = exp1_dir / "episodes"
     pert_types = ["friction_scale", "mass_scale", "obs_noise_std", "action_delay"]
-    fig, axes = plt.subplots(2, 2, figsize=(11, 8), sharey=False)
-    axes = axes.ravel()
-    for ax, perturb in zip(axes, pert_types, strict=True):
-        for pol, color, ls in (("hl_v2", "#1f77b4", "-"), ("deep_rl", "#d62728", "--")):
-            by_val: dict[float, list[float]] = defaultdict(list)
-            nom_by_seed: dict[int, float] = {}
-            for env_dir in episodes_dir.glob("*") if episodes_dir.exists() else []:
-                for fp in (env_dir / pol).glob(f"{perturb}=*"):
-                    val_str = fp.name.split("=", 1)[1].removesuffix(".jsonl")
-                    val = float(val_str)
-                    if fp.exists():
-                        with fp.open() as f:
-                            for line in f:
-                                row = json.loads(line)
-                                by_val[val].append(row["return"])
-                nom_fp = env_dir / pol / f"{perturb}=1.0.jsonl"
-                if perturb == "obs_noise_std":
-                    nom_fp = env_dir / pol / f"{perturb}=0.0.jsonl"
-                if nom_fp.exists():
-                    with nom_fp.open() as f:
-                        for line in f:
-                            row = json.loads(line)
-                            nom_by_seed[row["seed"]] = row["return"]
-            xs, ym, ylo, yhi = [], [], [], []
-            default_nom = float(np.mean(list(nom_by_seed.values()))) if nom_by_seed else 1.0
-            for val in sorted(by_val):
-                rets = by_val[val]
-                nom = default_nom if default_nom else 1.0
-                norm = [100.0 * r / nom for r in rets]
-                m = float(np.mean(norm))
-                lo, hi = ci95(norm)
-                xs.append(val)
-                ym.append(m)
-                ylo.append(lo)
-                yhi.append(hi)
-            if xs:
-                ax.plot(xs, ym, ls, color=color, label=f"{pol} % nominal", linewidth=2)
-                ax.fill_between(xs, ylo, yhi, color=color, alpha=0.15)
-        ax.set_title(perturb.replace("_", " "))
-        ax.set_xlabel("perturbation value")
-        ax.set_ylabel("% of nominal return")
-        ax.grid(True, alpha=0.3)
-    handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper right")
-    fig.suptitle("Fig 1 — OOD Generalization Cliff (retention %, pooled envs)")
+    envs = [e for e in MVP_ENVS if (episodes_dir / e).exists()] or list(MVP_ENVS)
+    nrows, ncols = len(envs), len(pert_types)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(3.6 * ncols, 3.2 * nrows), squeeze=False)
+    for i, env in enumerate(envs):
+        for j, perturb in enumerate(pert_types):
+            ax = axes[i][j]
+            for pol, color, ls in (("hl_v2", "#1f77b4", "-"), ("deep_rl", "#d62728", "--")):
+                xs, ym, ylo, yhi = load_retention_curves(episodes_dir, env, pol, perturb)
+                if xs:
+                    ax.plot(xs, ym, ls, color=color, label=pol, linewidth=1.8)
+                    ax.fill_between(xs, ylo, yhi, color=color, alpha=0.18)
+            nv = nominal_value(perturb)
+            ax.axhline(100, color="gray", linewidth=0.6, linestyle=":")
+            ax.scatter([nv], [100], color="gray", s=12, zorder=0)
+            if i == 0:
+                ax.set_title(perturb.replace("_", " "))
+            if j == 0:
+                ax.set_ylabel(f"{env}\n% nominal return")
+            ax.set_xlabel("value")
+            ax.grid(True, alpha=0.25)
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=2, bbox_to_anchor=(0.5, 1.02))
+    fig.suptitle("Fig 1 — OOD retention by environment (policy-specific nominal, 95% CI)", y=1.04)
     fig.tight_layout()
     for ext in ("png", "pdf"):
         fig.savefig(out / f"fig1_ood_cliff.{ext}", dpi=200, bbox_inches="tight")
@@ -94,49 +125,73 @@ def plot_exp1(exp1_dir: Path, out: Path) -> None:
 
 def plot_exp2(exp2_dir: Path, out: Path) -> None:
     rows = load_csv(exp2_dir / "exp2_ablation.csv")
-    envs = sorted({r["env"] for r in rows})
-    fig, axes = plt.subplots(1, len(envs), figsize=(4 * len(envs), 5), squeeze=False)
+    envs = [e for e in MVP_ENVS if any(r["env"] == e for r in rows)] or sorted({r["env"] for r in rows})
+
+    # Pareto: specialized gzip bytes vs nominal Δ return (one panel per env)
+    fig, axes = plt.subplots(1, len(envs), figsize=(4.2 * len(envs), 4.5), squeeze=False)
     for ax, env in zip(axes[0], envs, strict=True):
         sub = [r for r in rows if r["env"] == env and r["condition"] == "nominal"]
-        if not sub:
-            continue
         full = next((r for r in sub if r["variant"] == "full"), None)
-        full_ret = float(full["mean_return"]) if full else 1.0
-        xs, ys, labels = [], [], []
-        for r in sorted(sub, key=lambda x: int(x["gzip_bytes"])):
+        full_ret = float(full["mean_return"]) if full else 0.0
+        for r in sub:
             if r["variant"] == "full":
+                ax.scatter(int(r["gzip_bytes"]), 0.0, c="black", s=90, marker="*", label="full", zorder=5)
                 continue
-            xs.append(int(r["gzip_bytes"]))
-            ys.append(float(r["mean_return"]) - full_ret)
-            labels.append(r["variant"].replace("knockout_", ""))
-        ax.scatter(xs, ys, c=np.linspace(0.2, 0.9, len(xs)), cmap="viridis", s=80)
-        for x, y, lb in zip(xs, ys, labels, strict=True):
-            ax.annotate(lb, (x, y), fontsize=7, alpha=0.8)
+            name = r["variant"].replace("knockout_", "")
+            x = int(r["gzip_bytes"])
+            y = float(r["mean_return"]) - full_ret
+            ax.scatter(x, y, s=70)
+            ax.annotate(name, (x, y), fontsize=6, xytext=(3, 3), textcoords="offset points")
         ax.axhline(0, color="k", linewidth=0.5)
         ax.set_title(env)
-        ax.set_xlabel("gzip policy bytes")
+        ax.set_xlabel("specialized gzip_bytes")
         ax.set_ylabel("Δ return vs full (nominal)")
-    fig.suptitle("Fig 2 — Ablation Pareto (complexity vs nominal performance)")
+    fig.suptitle("Fig 2 — Ablation Pareto (pruned policy complexity vs nominal performance)")
     fig.tight_layout()
     for ext in ("png", "pdf"):
         fig.savefig(out / f"fig2_ablation_pareto.{ext}", dpi=200, bbox_inches="tight")
     plt.close(fig)
 
-    # Heatmap: knockout blocks × OOD conditions
-    fig2, ax2 = plt.subplots(figsize=(8, 6))
-    conds = ["nominal", "ood_friction", "ood_mass", "ood_noise", "ood_combined"]
-    variants = sorted({r["variant"] for r in rows if r["variant"].startswith("knockout_")})
-    mat = np.full((len(variants), len(conds)), np.nan)
-    for i, var in enumerate(variants):
-        for j, cond in enumerate(conds):
-            hit = [r for r in rows if r["variant"] == var and r["condition"] == cond]
-            if hit:
-                mat[i, j] = float(hit[0]["mean_return"])
-    im = ax2.imshow(mat, aspect="auto", cmap="RdYlGn")
-    ax2.set_xticks(range(len(conds)), labels=conds, rotation=30, ha="right")
-    ax2.set_yticks(range(len(variants)), labels=[v.replace("knockout_", "") for v in variants])
-    ax2.set_title("Fig 2b — Mean return by block knockout")
-    fig2.colorbar(im, ax=ax2, label="mean return")
+    # Heatmap: rows = env · block, cols = Nominal Δ, OOD mean Δ
+    labels: list[str] = []
+    nom_d: list[float] = []
+    ood_d: list[float] = []
+    for env in envs:
+        full_nom = next(
+            float(r["mean_return"])
+            for r in rows
+            if r["env"] == env and r["variant"] == "full" and r["condition"] == "nominal"
+        )
+        knockouts = sorted(
+            {r["variant"] for r in rows if r["env"] == env and r["variant"].startswith("knockout_")}
+        )
+        for var in knockouts:
+            block = var.replace("knockout_", "")
+            nom_r = next(
+                float(r["mean_return"])
+                for r in rows
+                if r["env"] == env and r["variant"] == var and r["condition"] == "nominal"
+            )
+            ood_rs = [
+                float(r["mean_return"])
+                for r in rows
+                if r["env"] == env and r["variant"] == var and r["condition"] in OOD_CONDITIONS
+            ]
+            labels.append(f"{env}\n{block}")
+            nom_d.append(nom_r - full_nom)
+            ood_d.append(float(np.mean(ood_rs)) - full_nom if ood_rs else float("nan"))
+
+    mat = np.column_stack([nom_d, ood_d])
+    fig2, ax2 = plt.subplots(figsize=(5.5, max(4, 0.35 * len(labels))))
+    vmax = np.nanmax(np.abs(mat))
+    im = ax2.imshow(mat, aspect="auto", cmap="RdYlGn", vmin=-vmax, vmax=vmax)
+    ax2.set_xticks([0, 1], labels=["Nominal Δ", "OOD mean Δ"])
+    ax2.set_yticks(range(len(labels)), labels=labels, fontsize=7)
+    for i in range(mat.shape[0]):
+        for j in range(mat.shape[1]):
+            ax2.text(j, i, f"{mat[i, j]:.0f}", ha="center", va="center", fontsize=6, color="black")
+    ax2.set_title("Fig 2b — Block knockout impact (Δ mean return vs full)")
+    fig2.colorbar(im, ax=ax2, label="Δ return")
     fig2.tight_layout()
     for ext in ("png", "pdf"):
         fig2.savefig(out / f"fig2_ablation_heatmap.{ext}", dpi=200, bbox_inches="tight")

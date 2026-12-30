@@ -25,7 +25,8 @@ def test_friction_mass_mutates_model_and_changes_rollout():
         m_nom = env_nom.unwrapped.model
         m_low = env_low.unwrapped.model
         assert not np.allclose(m_nom.geom_friction, m_low.geom_friction)
-        assert not np.allclose(m_nom.body_mass, m_low.body_mass)
+        assert not np.allclose(m_nom.body_mass[1:], m_low.body_mass[1:])
+        assert np.allclose(m_low.body_inertia[1:], snap.body_inertia[1:] * 1.5)
         pol = HLV2Policy("Ant-v5")
         r_nom = run_episode(env_nom, pol, seed=0, max_steps=80).return_
         r_low = run_episode(env_low, pol, seed=0, max_steps=80).return_
@@ -43,7 +44,13 @@ def test_physics_reset_restores_between_episodes():
         w.reset(seed=1)
         scaled = w.unwrapped.model.geom_friction.copy()
         w.reset(seed=2)
-        apply_physics_scales(w.unwrapped.model, snap, friction_scale=2.0, mass_scale=0.5)
+        apply_physics_scales(
+            w.unwrapped.model,
+            w.unwrapped.data,
+            snap,
+            friction_scale=2.0,
+            mass_scale=0.5,
+        )
         assert np.allclose(w.unwrapped.model.geom_friction, scaled)
     finally:
         env.close()

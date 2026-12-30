@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections import deque
-from copy import deepcopy
 from typing import Any
 
 import gymnasium as gym
+import mujoco
 import numpy as np
 
 
@@ -16,11 +16,24 @@ class PhysicsSnapshot:
     def __init__(self, model: Any) -> None:
         self.geom_friction = model.geom_friction.copy()
         self.body_mass = model.body_mass.copy()
+        self.body_inertia = model.body_inertia.copy()
 
 
-def apply_physics_scales(model: Any, snap: PhysicsSnapshot, *, friction_scale: float, mass_scale: float) -> None:
+def apply_physics_scales(
+    model: Any,
+    data: Any,
+    snap: PhysicsSnapshot,
+    *,
+    friction_scale: float,
+    mass_scale: float,
+) -> None:
     model.geom_friction[:] = snap.geom_friction * friction_scale
-    model.body_mass[:] = snap.body_mass * mass_scale
+    model.body_mass[:] = snap.body_mass
+    model.body_inertia[:] = snap.body_inertia
+    if mass_scale != 1.0:
+        model.body_mass[1:] = snap.body_mass[1:] * mass_scale
+        model.body_inertia[1:] = snap.body_inertia[1:] * mass_scale
+    mujoco.mj_setConst(model, data)
 
 
 class FrictionMassWrapper(gym.Wrapper):
@@ -34,6 +47,7 @@ class FrictionMassWrapper(gym.Wrapper):
         obs, info = self.env.reset(seed=seed, options=options)
         apply_physics_scales(
             self.env.unwrapped.model,
+            self.env.unwrapped.data,
             self._snap,
             friction_scale=self.friction_scale,
             mass_scale=self.mass_scale,
@@ -144,7 +158,9 @@ EXP2_CONDITIONS: dict[str, dict[str, float]] = {
 def assert_physics_mutation(env: gym.Env, friction_scale: float, mass_scale: float, snap: PhysicsSnapshot) -> None:
     model = env.unwrapped.model
     assert np.allclose(model.geom_friction, snap.geom_friction * friction_scale)
-    assert np.allclose(model.body_mass, snap.body_mass * mass_scale)
+    assert np.allclose(model.body_mass[0], snap.body_mass[0])
+    assert np.allclose(model.body_mass[1:], snap.body_mass[1:] * mass_scale)
+    assert np.allclose(model.body_inertia[1:], snap.body_inertia[1:] * mass_scale)
 
 
 def nominal_snapshot(env: gym.Env) -> PhysicsSnapshot:
