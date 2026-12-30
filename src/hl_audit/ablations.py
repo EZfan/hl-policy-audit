@@ -50,6 +50,15 @@ class _GateFolder(ast.NodeTransformer):
             return list(node.orelse)
         return list(node.body)
 
+    def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
+        self.generic_visit(node)
+        block = _parse_g_on(node.test)
+        if block is None:
+            return node
+        if block in self.disabled:
+            return node.orelse
+        return node.body
+
 
 def specialized_call_source(env_id: str, disabled: frozenset[str]) -> bytes:
     cls = INSTRUMENTED[env_id][0]

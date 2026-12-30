@@ -41,18 +41,20 @@ class FrictionMassWrapper(gym.Wrapper):
         super().__init__(env)
         self.friction_scale = float(friction_scale)
         self.mass_scale = float(mass_scale)
-        self._snap = PhysicsSnapshot(env.unwrapped.model)
+        model = env.unwrapped.model
+        self._snap = PhysicsSnapshot(model)
+        # mj_setConst must not run on live env data after reset (it clobbers qpos).
+        self._scratch_data = mujoco.MjData(model)
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
-        obs, info = self.env.reset(seed=seed, options=options)
         apply_physics_scales(
             self.env.unwrapped.model,
-            self.env.unwrapped.data,
+            self._scratch_data,
             self._snap,
             friction_scale=self.friction_scale,
             mass_scale=self.mass_scale,
         )
-        return obs, info
+        return self.env.reset(seed=seed, options=options)
 
 
 class ObsNoiseWrapper(gym.ObservationWrapper):

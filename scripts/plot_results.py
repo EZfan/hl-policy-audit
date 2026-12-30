@@ -40,11 +40,23 @@ def ci95(values: list[float]) -> tuple[float, float]:
 
 
 def nominal_value(perturb: str) -> float:
-    if perturb == "obs_noise_std":
-        return 0.0
-    if perturb == "action_delay":
+    if perturb in ("obs_noise_std", "action_delay"):
         return 0.0
     return 1.0
+
+
+def _values_equal(a: float, b: float) -> bool:
+    return float(a) == float(b)
+
+
+def _find_nominal_episode_file(pol_dir: Path, perturb: str) -> Path | None:
+    """Match ``action_delay=0.jsonl`` as well as ``action_delay=0.0.jsonl``."""
+    target = nominal_value(perturb)
+    for fp in pol_dir.glob(f"{perturb}=*.jsonl"):
+        val_str = fp.stem.split("=", 1)[1]
+        if _values_equal(float(val_str), target):
+            return fp
+    return None
 
 
 def load_retention_curves(
@@ -54,9 +66,9 @@ def load_retention_curves(
     pol_dir = episodes_dir / env / pol
     if not pol_dir.is_dir():
         return [], [], [], []
-    nom_fp = pol_dir / f"{perturb}={nominal_value(perturb)}.jsonl"
+    nom_fp = _find_nominal_episode_file(pol_dir, perturb)
     nom_by_seed: dict[int, float] = {}
-    if nom_fp.exists():
+    if nom_fp is not None:
         with nom_fp.open(encoding="utf-8") as f:
             for line in f:
                 row = json.loads(line)
@@ -65,7 +77,7 @@ def load_retention_curves(
     for fp in sorted(pol_dir.glob(f"{perturb}=*.jsonl")):
         val_str = fp.stem.split("=", 1)[1]
         val = float(val_str)
-        if val == nominal_value(perturb):
+        if _values_equal(val, nominal_value(perturb)):
             continue
         norms: list[float] = []
         with fp.open(encoding="utf-8") as f:
@@ -152,16 +164,17 @@ def plot_exp2(exp2_dir: Path, out: Path) -> None:
         fig.savefig(out / f"fig2_ablation_pareto.{ext}", dpi=200, bbox_inches="tight")
     plt.close(fig)
 
-    # Heatmap: rows = env · block, cols = Nominal Δ, OOD mean Δ
+    # Heatmap: rows = env · block, cols = Nominal Δ, OOD mean Δ (per-condition vs full)
     labels: list[str] = []
     nom_d: list[float] = []
     ood_d: list[float] = []
     for env in envs:
-        full_nom = next(
-            float(r["mean_return"])
+        full_by_cond = {
+            r["condition"]: float(r["mean_return"])
             for r in rows
-            if r["env"] == env and r["variant"] == "full" and r["condition"] == "nominal"
-        )
+            if r["env"] == env and r["variant"] == "full"
+        }
+        full_nom = full_by_cond.get("nominal", 0.0)
         knockouts = sorted(
             {r["variant"] for r in rows if r["env"] == env and r["variant"].startswith("knockout_")}
         )
@@ -172,27 +185,41 @@ def plot_exp2(exp2_dir: Path, out: Path) -> None:
                 for r in rows
                 if r["env"] == env and r["variant"] == var and r["condition"] == "nominal"
             )
-            ood_rs = [
-                float(r["mean_return"])
-                for r in rows
-                if r["env"] == env and r["variant"] == var and r["condition"] in OOD_CONDITIONS
-            ]
-            labels.append(f"{env}\n{block}")
+            ood_delta = []
+            for cond in OOD_CONDITIONS:
+                if cond not in full_by_cond:
+                    continue
+                ko_r = next(
+                    (
+                        float(r["mean_return"])
+                        for r in rows
+                        if r["env"] == env and r["variant"] == var and r["condition"] == cond
+                    ),
+                    None,
+                )
+                if ko_r is not None:
+                    ood_delta.append(ko_r - full_by_cond[cond])
+            labels.append(f"{env} · {block}")
             nom_d.append(nom_r - full_nom)
-            ood_d.append(float(np.mean(ood_rs)) - full_nom if ood_rs else float("nan"))
+            ood_d.append(float(np.mean(ood_delta)) if ood_delta else float("nan"))
 
     mat = np.column_stack([nom_d, ood_d])
-    fig2, ax2 = plt.subplots(figsize=(5.5, max(4, 0.35 * len(labels))))
-    vmax = np.nanmax(np.abs(mat))
+    row_h = 0.42
+    fig_h = max(5.0, row_h * len(labels) + 1.8)
+    fig2, ax2 = plt.subplots(figsize=(6.0, fig_h))
+    fig2.subplots_adjust(left=0.38, right=0.88, top=0.92, bottom=0.08)
+    vmax = np.nanmax(np.abs(mat)) if np.any(np.isfinite(mat)) else 1.0
     im = ax2.imshow(mat, aspect="auto", cmap="RdYlGn", vmin=-vmax, vmax=vmax)
-    ax2.set_xticks([0, 1], labels=["Nominal Δ", "OOD mean Δ"])
-    ax2.set_yticks(range(len(labels)), labels=labels, fontsize=7)
+    ax2.set_xticks([0, 1], labels=["Nominal Δ", "OOD mean Δ"], fontsize=9)
+    ax2.set_yticks(range(len(labels)), labels=labels, fontsize=8)
+    ax2.tick_params(axis="y", pad=4)
     for i in range(mat.shape[0]):
         for j in range(mat.shape[1]):
-            ax2.text(j, i, f"{mat[i, j]:.0f}", ha="center", va="center", fontsize=6, color="black")
-    ax2.set_title("Fig 2b — Block knockout impact (Δ mean return vs full)")
-    fig2.colorbar(im, ax=ax2, label="Δ return")
-    fig2.tight_layout()
+            if not np.isfinite(mat[i, j]):
+                continue
+            ax2.text(j, i, f"{mat[i, j]:.0f}", ha="center", va="center", fontsize=7, color="black")
+    ax2.set_title("Fig 2b — Block knockout impact (Δ vs full, matched condition)", fontsize=10)
+    fig2.colorbar(im, ax=ax2, label="Δ return", shrink=0.75)
     for ext in ("png", "pdf"):
         fig2.savefig(out / f"fig2_ablation_heatmap.{ext}", dpi=200, bbox_inches="tight")
     plt.close(fig2)

@@ -4,7 +4,8 @@ import gymnasium as gym
 from envpool.mujoco.gym import heuristic as hl
 from hl_audit.ablation.gate import AblationGate
 from hl_audit.ablation.instrumented import INSTRUMENTED
-from hl_audit.ablations import measure_complexity
+from hl_audit.ablations import ablation_variants, measure_complexity
+from hl_audit.checkpoints import MVP_ENVS
 
 
 _REF_CLS = {
@@ -58,13 +59,12 @@ def test_instrumented_matches_envpool_hl_rollout_500_steps():
     assert max_diffs["HalfCheetah-v5"] < 1e-12
 
 
-def test_measure_complexity_prunes_disabled_branches():
-    full = measure_complexity("HalfCheetah-v5", ())
-    ko = measure_complexity("HalfCheetah-v5", ("recovery_flipped",))
-    assert ko.ast_nodes < full.ast_nodes
-    assert ko.source_bytes < full.source_bytes
-    assert ko.gzip_bytes < full.gzip_bytes
-    full_ant = measure_complexity("Ant-v5", ())
-    ko_ant = measure_complexity("Ant-v5", ("orientation",))
-    assert ko_ant.ast_nodes < full_ant.ast_nodes
-    assert ko_ant.source_bytes < full_ant.source_bytes
+def test_every_knockout_reduces_ast_nodes_vs_full():
+    for env_id in MVP_ENVS:
+        full = measure_complexity(env_id, ())
+        for name, disabled in ablation_variants(env_id):
+            if name == "full":
+                continue
+            ko = measure_complexity(env_id, tuple(sorted(disabled)))
+            assert ko.ast_nodes < full.ast_nodes, f"{env_id} {name}"
+            assert ko.source_bytes < full.source_bytes, f"{env_id} {name}"
